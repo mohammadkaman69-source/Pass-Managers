@@ -1,0 +1,2613 @@
+===== PHASE B: MONITORING RELEASE DESIGN =====
+DATE=Fri Dec 11 14:53:18 +0330 2026
+BASE=/root/opdesk-review-2026-12-11/source-shadow-safe
+RELEASE=/root/opdesk-review-2026-12-11/source-monitoring-release
+
+===== FILE: backend/src/core/shadow.ts =====
+     1	/**
+     2	 * Shadow mode (OPDESK_SHADOW=1): a second OpDesk instance run beside the live one, against
+     3	 * a copy of the app database, to compare the two on real PBX traffic.
+     4	 *
+     5	 * It must watch the PBX without changing it: two servers acting on the same Asterisk would
+     6	 * pause agents twice, rewrite each other's dialplan files and delete recordings the live
+     7	 * instance still lists. So in shadow mode every way out of the process that could change
+     8	 * something is filtered here, in one place, instead of trusting each caller to check:
+     9	 *
+    10	 *   - AMI actions: only the read-only ones below reach Asterisk.
+    11	 *   - Child processes: only `asterisk -rx "<read-only CLI command>"`.
+    12	 *   - File deletes and config writes: none.
+    13	 *
+    14	 * Refused calls look like a failed call to the code that made them (null AMI reply,
+    15	 * non-zero exit), which every caller already handles.
+    16	 */
+    17	
+    18	import { envFlag } from './config';
+    19	import { getLogger } from './logger';
+    20	
+    21	const log = getLogger('core.shadow');
+    22	
+    23	/** True when this instance must not change the PBX, its config files or its recordings. */
+    24	export function shadowMode(): boolean {
+    25	  return envFlag('OPDESK_SHADOW', false);
+    26	}
+    27	
+    28	// Actions that only read state. Login/Logoff/Events/Ping manage the session itself.
+    29	const READ_ONLY_AMI_ACTIONS = new Set(
+    30	  [
+    31	    'Login', 'Logoff', 'Challenge', 'Events', 'Ping', 'ListCommands', 'CoreSettings', 'CoreStatus',
+    32	    'CoreShowChannels', 'Status', 'ExtensionState', 'ExtensionStateList', 'DeviceStateList',
+    33	    'PresenceStateList', 'QueueStatus', 'QueueSummary', 'DBGet', 'DBGetTree', 'Getvar',
+    34	    'PJSIPShowEndpoints', 'PJSIPShowEndpoint', 'PJSIPShowContacts', 'PJSIPShowAors',
+    35	    'PJSIPShowRegistrationsInbound', 'PJSIPShowRegistrationsOutbound', 'SIPpeers', 'SIPshowpeer',
+    36	    'SIPshowregistry', 'IAXpeers', 'BridgeList', 'BridgeInfo', 'MailboxCount', 'MailboxStatus',
+    37	    'ParkedCalls', 'Agents', 'ConfbridgeList', 'ConfbridgeListRooms', 'ShowDialPlan',
+    38	  ].map((a) => a.toLowerCase()),
+    39	);
+    40	
+    41	// CLI commands that only print. Anything else (reload, originate, database put/del, …) is refused.
+    42	const READ_ONLY_CLI = /^\s*(core show|database show|database get|pjsip show|sip show|queue show|dialplan show|manager show|module show|iax2 show|bridge show|confbridge list)\b/i;
+    43	
+    44	/** True when `action` (with `params`) may be sent to Asterisk in shadow mode. */
+    45	export function amiActionAllowed(action: string, params: Record<string, unknown> | null): boolean {
+    46	  if (!shadowMode()) return true;
+    47	  const name = String(action || '').toLowerCase();
+    48	  if (name === 'command') return READ_ONLY_CLI.test(String(params?.Command ?? params?.command ?? ''));
+    49	  return READ_ONLY_AMI_ACTIONS.has(name);
+    50	}
+    51	
+    52	/** True when the child process `argv` may run in shadow mode. */
+    53	export function commandAllowed(argv: string[]): boolean {
+    54	  if (!shadowMode()) return true;
+    55	  let args = [...argv];
+    56	  if (args[0] === 'sudo') args = args.slice(1).filter((a, i) => !(i === 0 && a === '-n'));
+    57	  const prog = (args[0] || '').split('/').pop();
+    58	  return prog === 'asterisk' && args[1] === '-rx' && READ_ONLY_CLI.test(args[2] || '');
+    59	}
+    60	
+    61	/** Log one refused side effect (the caller then behaves as if it failed). */
+    62	export function refused(what: string): void {
+    63	  log.info('Shadow mode: refused %s', what);
+    64	}
+
+===== FILE: backend/src/core/lifespan.ts =====
+     1	/**
+     2	 * Application lifespan: startup and shutdown, driven by LifespanService in app.module.ts.
+     3	 *
+     4	 * Startup, in the order the subsystems depend on each other:
+     5	 *   1. App DB schema, seeds, default settings, WebRTC URL and CRM field renames (db/migrate.ts)
+     6	 *   2. CRM connector + contact resolver
+     7	 *   3. QoS / mobile-wake dialplan (when enabled in settings)
+     8	 *   4. Push service + SIP push
+     9	 *   5. Call-recording dialplan (when enabled)
+    10	 *   6. AMI monitor -> state bridge, agent presence, background jobs (services/realtime.ts)
+    11	 * Shutdown runs the other way round and never throws.
+    12	 *
+    13	 * OPDESK_SHADOW=1 (core/shadow.ts) runs all of this against a copy of the app database
+    14	 * while refusing every PBX change, so it can sit beside the live instance.
+    15	 */
+    16	
+    17	import { closeWebSockets } from '../api/routes/ws';
+    18	import { mobileWakeSettings } from '../api/routes/push.controller';
+    19	import * as dbm from '../db/db-manager';
+    20	import { closePools } from '../db/pool';
+    21	import { closeCrmRuntime, initCrmRuntime } from '../integrations/crm-lookup';
+    22	import { loadCrmSyncConfig } from '../integrations/crm';
+    23	import * as pushService from '../integrations/push-service';
+    24	import { setContactNameResolver } from '../services/call-log';
+    25	import { enableMobileWake, enableQos, enableRecording, recordingHookConflicts } from '../services/dialplan';
+    26	import { startRealtime, stopRealtime } from '../services/realtime';
+    27	import * as firewallGeoip from '../services/firewall-geoip';
+    28	import * as sipPush from '../services/sip-push';
+    29	import { startRecoverySweep, stopRecoverySweep, stopVadWorker } from '../services/vad-runner';
+    30	import { env } from './config';
+    31	import { getLogger } from './logger';
+    32	import { runtime } from './runtime';
+    33	import { shadowMode } from './shadow';
+    34	import { sipTracer } from './system-logs';
+    35	
+    36	export { shadowMode };
+    37	
+    38	const log = getLogger('core.lifespan');
+    39	
+    40	type StepFn = () => Promise<void> | void;
+    41	
+    42	const startupSteps: [string, StepFn][] = [];
+    43	const shutdownSteps: [string, StepFn][] = [];
+    44	
+    45	/**
+    46	 * Register an extra startup step (runs after the built-in ones, in registration order). A
+    47	 * failing step is logged and the server keeps booting, as the Python lifespan did for every
+    48	 * optional subsystem.
+    49	 */
+    50	export function onStartup(name: string, fn: StepFn): void {
+    51	  startupSteps.push([name, fn]);
+    52	}
+    53	
+    54	/** Register a shutdown step (runs before the built-in ones, most recent first). */
+    55	export function onShutdown(name: string, fn: StepFn): void {
+    56	  shutdownSteps.push([name, fn]);
+    57	}
+    58	
+    59	/**
+    60	 * Step 1: ensure the app DB schema. db/migrate.ts is loaded by a computed path so this file
+    61	 * compiles before that module exists; whichever entry point it exports is called.
+    62	 */
+    63	async function migrateDatabase(): Promise<void> {
+    64	  const modPath = '../db/migrate';
+    65	  let mod: Record<string, unknown>;
+    66	  try {
+    67	    mod = (await import(modPath)) as Record<string, unknown>;
+    68	  } catch (e) {
+    69	    log.warning('db/migrate not available, schema not checked: %s', e);
+    70	    return;
+    71	  }
+    72	  for (const name of ['migrate', 'runMigrations', 'ensureSchema', 'initDatabase', 'default']) {
+    73	    const fn = mod[name];
+    74	    if (typeof fn === 'function') {
+    75	      await (fn as () => Promise<unknown>)();
+    76	      return;
+    77	    }
+    78	  }
+    79	  log.warning('db/migrate exports no migrate() entry point; schema not checked');
+    80	}
+    81	
+    82	const truthy = (v: string | null | undefined): boolean => ['true', '1', 'yes'].includes(String(v ?? '').trim().toLowerCase());
+    83	
+    84	/** Run one optional startup step: a failure is logged and the server keeps booting. */
+    85	async function optional(name: string, fn: StepFn): Promise<void> {
+    86	  try {
+    87	    await fn();
+    88	  } catch (e) {
+    89	    log.error('Startup step %s failed: %s', name, e, e);
+    90	  }
+    91	}
+    92	
+    93	/** Boot the subsystems in order. Never throws for an optional subsystem. */
+    94	export async function startup(): Promise<void> {
+    95	  log.info('Starting OpDesk server...');
+    96	  if (shadowMode()) log.warning('Shadow mode: PBX changes are refused (read-only AMI, no config writes, no file deletes)');
+    97	
+    98	  // 1. DB schema. A failure here is fatal: every route needs the tables.
+    99	  await migrateDatabase();
+   100	
+   101	  // 2. CRM connector (+ field migration) and the contact resolver's config and phonebook.
+   102	  await optional('CRM runtime', () => initCrmRuntime());
+   103	  // Call History names a row's remote party from the phonebook: a memory lookup that never
+   104	  // starts a CRM fetch, read through runtime so a rebuilt resolver is picked up.
+   105	  setContactNameResolver((n) => runtime.contactResolver?.nameFor(n) ?? null);
+   106	
+   107	  // 3. Dialplan features that must survive an Asterisk config regeneration.
+   108	  await optional('QoS', async () => {
+   109	    if (!truthy(await dbm.getSetting('QOS_ENABLED', env('QOS_ENABLED', '')))) {
+   110	      log.info('QOS_ENABLED is not set or disabled. QoS will not be configured automatically.');
+   111	      return;
+   112	    }
+   113	    log.info((await enableQos()) ? 'QoS configuration enabled on startup' : 'Failed to enable QoS configuration on startup');
+   114	  });
+   115	  const wake = await mobileWakeSettings().catch((e: unknown) => {
+   116	    log.warning('Mobile wake settings not read: %s', e);
+   117	    return null;
+   118	  });
+   119	  if (wake?.enabled) {
+   120	    await optional('mobile wake', async () => {
+   121	      const ok = await enableMobileWake(wake.hold_seconds, wake.settle_seconds);
+   122	      if (ok) log.info('Mobile wake dialplan enabled on startup (hold=%ss, settle=%ss)', wake.hold_seconds, wake.settle_seconds);
+   123	      else log.warning('Failed to enable mobile wake dialplan on startup');
+   124	    });
+   125	  }
+   126	
+   127	  // 4. Push providers and the RFC 8599 SIP push watcher.
+   128	  await optional('push service', () => pushService.reloadConfig());
+   129	  await optional('SIP push', () => sipPush.start(!!wake?.enabled, wake?.client_marker ?? ''));
+   130	
+   131	  // 5. Call recording dialplan.
+   132	  await optional('call recording', async () => {
+   133	    if (!truthy(await dbm.getSetting('RECORDING_ENABLED', env('RECORDING_ENABLED', '')))) return;
+   134	    const format = (await dbm.getSetting('RECORDING_FORMAT', env('RECORDING_FORMAT', 'wav'))) || 'wav';
+   135	    if (!(await enableRecording({ mixFormat: format }))) {
+   136	      log.warning('Failed to enable call recording dialplan on startup');
+   137	      return;
+   138	    }
+   139	    log.info('Call recording dialplan enabled on startup (format=%s)', format);
+   140	    // Recordings whose call was up across a restart never got their post-call run (the hangup
+   141	    // path keys it on state from call start); the sweep finds them by their leftover legs.
+   142	    startRecoverySweep();
+   143	    const conflicts = await recordingHookConflicts();
+   144	    if (conflicts && conflicts.length) {
+   145	      // Left as is (an admin's choice is not undone at boot); Settings -> Recordings shows it.
+   146	      log.warning('Call recording is on but not wired: the predial hooks are defined by %s', JSON.stringify(conflicts));
+   147	    }
+   148	  });
+   149	
+   150	  // 6. GeoIP firewall: the kernel forgets the rules on reboot, so re-apply them; a timer
+   151	  //    re-hooks the chain if something flushes INPUT and refreshes the data weekly.
+   152	  await optional('GeoIP firewall', () => firewallGeoip.start());
+   153	
+   154	  // 7. AMI monitor, state bridge, agent presence and the background jobs.
+   155	  await optional('realtime', async () => {
+   156	    await startRealtime({ crmConnector: runtime.crmConnector, crmSyncConfig: await loadCrmSyncConfig() });
+   157	  });
+   158	
+   159	  for (const [name, fn] of startupSteps) await optional(name, fn);
+   160	  log.info('Startup complete');
+   161	}
+   162	
+   163	/** Stop everything startup started, newest first. Never throws. */
+   164	export async function shutdown(): Promise<void> {
+   165	  const step = async (name: string, fn: StepFn): Promise<void> => {
+   166	    try {
+   167	      await fn();
+   168	    } catch (e) {
+   169	      log.warning('Shutdown step %s failed: %s', name, e);
+   170	    }
+   171	  };
+   172	  for (const [name, fn] of [...shutdownSteps].reverse()) await step(name, fn);
+   173	
+   174	  await step('realtime', () => stopRealtime());
+   175	  // Close every open socket so clients reconnect to the next process.
+   176	  await step('websockets', () => closeWebSockets());
+   177	  await step('CRM runtime', () => closeCrmRuntime());
+   178	  await step('SIP push', () => sipPush.stop());
+   179	  // Only the timer: the rules stay in the kernel across an OpDesk restart.
+   180	  await step('GeoIP firewall', () => firewallGeoip.stop());
+   181	  await step('push service', () => pushService.close());
+   182	  await step('SIP trace', () => sipTracer.stop());
+   183	  await step('recording recovery', () => stopRecoverySweep());
+   184	  await step('VAD worker', () => stopVadWorker());
+   185	  await step('DB pools', () => closePools());
+   186	  log.info('Shutdown complete');
+   187	}
+
+===== FILE: backend/src/services/realtime.ts =====
+     1	/**
+     2	 * Startup / shutdown of the realtime stack: the AMI monitor, the WebSocket state bridge,
+     3	 * agent presence and the hangup-side pushes. The lifespan calls startRealtime() once
+     4	 * (after the DB, CRM connector and push services are up) and stopRealtime() on shutdown.
+     5	 *
+     6	 * Port of the AMI half of server.py's lifespan() (api-contract.md §6 step 9-10).
+     7	 */
+     8	
+     9	import { AMIEventBridge, broadcastStateNow, historyExtensions, setBridge, type LiveScope } from '../core/event-bridge';
+    10	import { getLogger, pyStr } from '../core/logger';
+    11	import { createTask, monotonic, sleep } from '../core/py';
+    12	import { runtime } from '../core/runtime';
+    13	import { amiEventBuffer } from '../core/system-logs';
+    14	import * as dbm from '../db/db-manager';
+    15	import type { CRMConnector, CRMSyncConfig } from '../integrations/crm';
+    16	import * as pushService from '../integrations/push-service';
+    17	import { RegistrationTracker } from './registration';
+    18	import { AgentStateManager } from './agent-state';
+    19	import { AMIExtensionsMonitor, logStartupSummary } from './ami';
+    20	import { startBackgroundJobs, stopBackgroundJobs } from './background';
+    21	import * as sipPush from './sip-push';
+    22	
+    23	const log = getLogger('services.realtime');
+    24	
+    25	/** A predial VoIP push suppresses the ring-time push for this long (seconds). */
+    26	export const AMI_CONNECT_ATTEMPTS = 10;
+    27	export const AMI_CONNECT_RETRY_SECONDS = 3;
+    28	
+    29	export interface StartRealtimeOptions {
+    30	  crmConnector?: CRMConnector | null;
+    31	  crmSyncConfig?: CRMSyncConfig | null;
+    32	  /** Override for tests. */
+    33	  monitor?: AMIExtensionsMonitor;
+    34	  connectAttempts?: number;
+    35	  retrySeconds?: number;
+    36	}
+    37	
+    38	/**
+    39	 * Connect to AMI (10 attempts, 3 s apart: a SIP TLS enable may have just restarted
+    40	 * Asterisk), sync, and start everything that hangs off the monitor. Returns false (and
+    41	 * leaves runtime.monitor null) when AMI never answered: the app still serves HTTP.
+    42	 * The daily background jobs start either way.
+    43	 */
+    44	export async function startRealtime(opts: StartRealtimeOptions = {}): Promise<boolean> {
+    45	  const monitor = opts.monitor ?? new AMIExtensionsMonitor({
+    46	    crmConnector: opts.crmConnector ?? null,
+    47	    crmSyncConfig: opts.crmSyncConfig ?? null,
+    48	  });
+    49	  const attempts = opts.connectAttempts ?? AMI_CONNECT_ATTEMPTS;
+    50	  const retry = opts.retrySeconds ?? AMI_CONNECT_RETRY_SECONDS;
+    51	
+    52	  // In shadow mode the monitor still connects: core/shadow.ts lets only read-only AMI
+    53	  // actions through, so a side-by-side instance sees live state without acting on it.
+    54	  startBackgroundJobs();
+    55	
+    56	  let connected = false;
+    57	  for (let attempt = 1; attempt <= attempts; attempt++) {
+    58	    if (await monitor.connect()) {
+    59	      connected = true;
+    60	      break;
+    61	    }
+    62	    if (attempt < attempts) {
+    63	      log.warning('AMI connect attempt %d/%d failed — retrying in %ds', attempt, attempts, retry);
+    64	      await sleep(retry);
+    65	    }
+    66	  }
+    67	  if (!connected) {
+    68	    log.error('Failed to connect to AMI');
+    69	    return false;
+    70	  }
+    71	  log.info('Connected to AMI');
+    72	  runtime.monitor = monitor;
+    73	
+    74	  // Monitored extensions (null = PBX read failed: keep none rather than prune).
+    75	  try {
+    76	    const extensions = await dbm.getExtensionsFromDb();
+    77	    if (extensions && extensions.length) {
+    78	      monitor.monitored = new Set(extensions.map((e) => String(e)));
+    79	      log.info(`Monitoring ${extensions.length} extensions`);
+    80	    }
+    81	  } catch (e) {
+    82	    log.warning('Extension list not loaded: %s', e);
+    83	  }
+    84	  await monitor.loadDeviceTechs();
+    85	
+    86	  // Initial sync, before live events are processed. Queues first: it also waits out a
+    87	  // still-booting Asterisk, so the other syncs read a live PBX.
+    88	  await monitor.syncQueuesWhenReady();
+    89	  await monitor.syncExtensionStatuses();
+    90	  await monitor.syncActiveCalls();
+    91	  await monitor.syncDndState();
+    92	  logStartupSummary(monitor);
+    93	
+    94	  monitor.setCallNotificationCallback((ext: string) => {
+    95	    createTask(sendCallNotificationNew(ext));
+    96	    createTask(dispatchMissedCallPush(ext));
+    97	  });
+    98	  monitor.setCallOutcomeCallback((ext: string, status: string, linkedid: string) => {
+    99	    createTask(sendToOwnExtension(ext, { type: 'call_outcome', extension: ext, status, linkedid }));
+   100	  });
+   101	  // System Logs panel (buffer disabled by default: one attribute read per event).
+   102	  monitor.setRawEventSink((p) => amiEventBuffer.add(p));
+   103	  monitor.setIncomingCallCallback((ext, caller, callId, displayName) => {
+   104	    sipPush.onIncomingCall(ext, caller, callId, displayName);
+   105	  });
+   106	
+   107	  await monitor.startEvents();
+   108	
+   109	  const bridge = new AMIEventBridge(monitor);
+   110	  setBridge(bridge);
+   111	  await bridge.start();
+   112	
+   113	  // Presence: reachability (registered / push-wakeable) drives availability for every
+   114	  // extension; queue login and DND are reconciled from AMI and AstDB.
+   115	  const registration = new RegistrationTracker(monitor);
+   116	  const agentState = new AgentStateManager(monitor);
+   117	  agentState.registration = registration;
+   118	  agentState.wokenAt = (ext) => runtime.wokenAt.get(ext) ?? null;
+   119	  registration.listener = agentState;
+   120	  runtime.agentState = agentState;
+   121	  runtime.registration = registration;
+   122	  try {
+   123	    await registration.hydrate();
+   124	  } catch (e) {
+   125	    log.warning('Reachability hydrate failed: %s', e);
+   126	  }
+   127	  monitor.registerEventCallback((ev) => agentState.handleAmiEvent(ev));
+   128	  monitor.registerEventCallback((ev) => registration.handleAmiEvent(ev));
+   129	  try {
+   130	    await agentState.hydrate();
+   131	  } catch (e) {
+   132	    log.warning('Agent presence hydrate failed: %s', e);
+   133	  }
+   134	  registration.start();
+   135	
+   136	  log.info('🎯 Server ready - tracking realtime AMI events');
+   137	  return true;
+   138	}
+   139	
+   140	/** Shutdown: bridge, monitor, background jobs. Each step is bounded and never throws. */
+   141	export async function stopRealtime(): Promise<void> {
+   142	  stopBackgroundJobs();
+   143	  const step = async (name: string, fn: () => Promise<unknown> | unknown) => {
+   144	    try {
+   145	      await Promise.race([Promise.resolve().then(fn), sleep(5)]);
+   146	    } catch (e) {
+   147	      log.warning('Shutdown step %s failed: %s', name, e);
+   148	    }
+   149	  };
+   150	  const { getBridge } = await import('../core/event-bridge');
+   151	  const bridge = getBridge();
+   152	  if (bridge) await step('event bridge', () => bridge.stop());
+   153	  setBridge(null);
+   154	  const monitor = runtime.monitor;
+   155	  if (monitor) await step('ami', () => monitor.disconnect());
+   156	  runtime.registration?.stop();
+   157	  runtime.registration = null;
+   158	  runtime.agentState = null;
+   159	  runtime.monitor = null;
+   160	}
+   161	
+   162	/**
+   163	 * `call_notification_new` to every socket allowed to see `ext`'s notifications (history
+   164	 * scope: admin, the supervisors of its groups, the agent themself). The client refetches
+   165	 * /api/call-notifications on it.
+   166	 */
+   167	export async function sendCallNotificationNew(ext: string): Promise<void> {
+   168	  const msg = { type: 'call_notification_new', extension: ext };
+   169	  const manager = runtime.manager;
+   170	  for (const ws of [...manager.activeConnections]) {
+   171	    const allowed = historyExtensions(manager.getScope(ws) as LiveScope);
+   172	    if (allowed === null || allowed.includes(String(ext))) await manager.sendPersonal(ws, msg);
+   173	  }
+   174	}
+   175	
+   176	/** A frame only for the connections of users whose own extension is `ext`. */
+   177	export async function sendToOwnExtension(ext: string, msg: Record<string, unknown>): Promise<void> {
+   178	  const target = String(ext || '').trim();
+   179	  if (!target) return;
+   180	  const manager = runtime.manager;
+   181	  for (const ws of [...manager.activeConnections]) {
+   182	    const scope = manager.getScope(ws) as LiveScope;
+   183	    if (String(scope.extension || '').trim() === target) await manager.sendPersonal(ws, msg);
+   184	  }
+   185	}
+   186	
+   187	/** Missed-call banner from the latest notification row, as an alert push. */
+   188	export async function dispatchMissedCallPush(ext: string): Promise<void> {
+   189	  try {
+   190	    const rows = await dbm.getCallNotificationsFromDb({ extension: ext, limit: 1 });
+   191	    const row: Record<string, any> = rows && rows.length ? rows[0] : {};
+   192	    const caller = row.caller_from || 'Unknown';
+   193	    let body = `Missed call from ${caller}`;
+   194	    if (row.queue) body += ` (queue ${row.queue})`;
+   195	    await pushService.sendAlert(ext, 'Missed call', body, {
+   196	      type: 'call_notification_new',
+   197	      extension: ext,
+   198	      caller_from: row.caller_from || '',
+   199	      queue: row.queue || '',
+   200	      reason: row.reason || '',
+   201	      call_id: row.call_id || '',
+   202	    });
+   203	  } catch (e) {
+   204	    log.debug('missed-call push dispatch error: %s', pyStr(e));
+   205	  }
+   206	}
+   207	
+   208	export { broadcastStateNow };
+
+===== FILE: backend/src/services/background.ts =====
+     1	/**
+     2	 * Background jobs the lifespan starts (via services/realtime.startRealtime):
+     3	 *
+     4	 *   * analytics pre-aggregation (services/analytics.startAggregationLoop: hourly/daily
+     5	 *     buckets every 15 min, plus its own daily prune of stale device tokens and old
+     6	 *     webhook deliveries);
+     7	 *   * read call notifications older than 7 days are deleted once a day. schema.sql's
+     8	 *     MySQL EVENT did this, but event_scheduler is off on most boxes (FreePBX and Issabel
+     9	 *     alike), so the rows were never cleaned;
+    10	 *   * recording retention (services/recording.runRecordingRetention), once a day;
+    11	 *   * the daily shift reset (agent presence), polled every 5 minutes.
+    12	 *
+    13	 * Every loop logs and continues; none of them can stop the process. In shadow mode (a
+    14	 * side-by-side test instance) nothing that writes runs.
+    15	 */
+    16	
+    17	import { getLogger } from '../core/logger';
+    18	import { dateIso } from '../core/py';
+    19	import { runtime } from '../core/runtime';
+    20	import * as dbm from '../db/db-manager';
+    21	import { formatShiftResetTime, shiftDayStart, shiftResetMinutes } from './agent-state';
+    22	
+    23	const log = getLogger('services.background');
+    24	
+    25	export const NOTIFICATION_RETENTION_DAYS = 7;
+    26	const DAY_SECONDS = 86_400;
+    27	const SHIFT_RESET_POLL_SECONDS = 300;
+    28	
+    29	const timers: NodeJS.Timeout[] = [];
+    30	let started = false;
+    31	
+    32	/** Run `fn` after `firstDelay` seconds, then every `interval` seconds; errors are logged. */
+    33	function every(name: string, firstDelay: number, interval: number, fn: () => Promise<unknown>): void {
+    34	  let running = false;
+    35	  const run = async () => {
+    36	    if (running) return;
+    37	    running = true;
+    38	    try {
+    39	      await fn();
+    40	    } catch (e) {
+    41	      log.warning('%s failed: %s', name, e);
+    42	    } finally {
+    43	      running = false;
+    44	    }
+    45	  };
+    46	  const first = setTimeout(() => {
+    47	    void run();
+    48	    const t = setInterval(() => void run(), interval * 1000);
+    49	    t.unref();
+    50	    timers.push(t);
+    51	  }, firstDelay * 1000);
+    52	  first.unref();
+    53	  timers.push(first);
+    54	}
+    55	
+    56	/** Delete read call notifications older than the retention window. */
+    57	export async function cleanupNotifications(days = NOTIFICATION_RETENTION_DAYS): Promise<number> {
+    58	  const removed = await dbm.cleanupReadCallNotifications(days);
+    59	  if (removed) log.info('Deleted %s read call notification(s) older than %s days', removed, days);
+    60	  return removed;
+    61	}
+    62	
+    63	/** Daily recording retention sweep (age / size quotas from Settings). */
+    64	export async function recordingRetention(): Promise<void> {
+    65	  const mod = (await import('./recording')) as { runRecordingRetention?: () => Promise<{ local_deleted: number }> };
+    66	  if (typeof mod.runRecordingRetention !== 'function') return;
+    67	  const summary = await mod.runRecordingRetention();
+    68	  if (summary && summary.local_deleted) log.info('Recording retention sweep: %s', JSON.stringify(summary));
+    69	}
+    70	
+    71	/** Analytics pre-aggregation loop (runs forever inside services/analytics). */
+    72	async function startAggregation(): Promise<void> {
+    73	  const mod = (await import('./analytics')) as { startAggregationLoop?: () => Promise<void> };
+    74	  if (typeof mod.startAggregationLoop === 'function') {
+    75	    void mod.startAggregationLoop().catch((e) => log.warning('analytics aggregation loop stopped: %s', e));
+    76	  }
+    77	}
+    78	
+    79	/**
+    80	 * State of the daily shift reset: the shift day the last reset belonged to. A restart is
+    81	 * not a missed boundary: the current shift day is adopted, so a backend that comes up at
+    82	 * 09:00 does not log the floor out for a boundary that passed at 00:00. Neither is a new
+    83	 * reset time: moving 00:00 to 15:00 at 14:00 puts "now" in a shift day that started at
+    84	 * 15:00 yesterday, which is not a boundary passing; the clock re-anchors without firing.
+    85	 */
+    86	export class ShiftResetClock {
+    87	  lastResetDay: string | null = null;
+    88	  private minutes: number | null;
+    89	
+    90	  constructor(minutes: number | null, now = new Date()) {
+    91	    this.minutes = minutes;
+    92	    if (minutes !== null) this.lastResetDay = dateIso(shiftDayStart(now, minutes));
+    93	  }
+    94	
+    95	  /** True when the boundary passed since the last call (and records it). */
+    96	  due(minutes: number | null, now = new Date()): boolean {
+    97	    if (minutes === null) {
+    98	      this.lastResetDay = null; // turned off: re-arm cleanly when turned back on
+    99	      this.minutes = null;
+   100	      return false;
+   101	    }
+   102	    const day = dateIso(shiftDayStart(now, minutes));
+   103	    if (minutes !== this.minutes) {
+   104	      this.minutes = minutes;
+   105	      this.lastResetDay = day;
+   106	      return false;
+   107	    }
+   108	    if (this.lastResetDay === null) {
+   109	      this.lastResetDay = day;
+   110	      return false;
+   111	    }
+   112	    if (day !== this.lastResetDay) {
+   113	      this.lastResetDay = day;
+   114	      return true;
+   115	    }
+   116	    return false;
+   117	  }
+   118	}
+   119	
+   120	async function startShiftReset(): Promise<void> {
+   121	  const clock = new ShiftResetClock(await shiftResetMinutes());
+   122	  every('Shift reset', SHIFT_RESET_POLL_SECONDS, SHIFT_RESET_POLL_SECONDS, async () => {
+   123	    const minutes = await shiftResetMinutes();
+   124	    if (!clock.due(minutes) || !runtime.agentState) return;
+   125	    const summary = await runtime.agentState.dailyReset('system');
+   126	    log.info('Shift reset at %s: %s', formatShiftResetTime(minutes), JSON.stringify(summary));
+   127	  });
+   128	}
+   129	
+   130	/** Drop audit rows older than AUDIT_RETENTION_DAYS (Settings; default 365). */
+   131	async function auditRetention(): Promise<void> {
+   132	  const raw = Number.parseInt((await dbm.getSetting('AUDIT_RETENTION_DAYS', String(dbm.DEFAULT_AUDIT_RETENTION_DAYS))) || '', 10);
+   133	  const days = Number.isFinite(raw) && raw > 0 ? raw : dbm.DEFAULT_AUDIT_RETENTION_DAYS;
+   134	  const removed = await dbm.pruneAuditLog(days);
+   135	  if (removed) log.info('Audit retention: removed %s rows older than %s days', removed, days);
+   136	}
+   137	
+   138	/** Start every background job once (idempotent). */
+   139	export function startBackgroundJobs(): void {
+   140	  if (started) return;
+   141	  started = true;
+   142	  every('Call notification cleanup', 120, DAY_SECONDS, () => cleanupNotifications());
+   143	  every('Recording retention', 60, DAY_SECONDS, () => recordingRetention());
+   144	  every('Audit retention', 180, DAY_SECONDS, () => auditRetention());
+   145	  void startAggregation().catch((e) => log.warning('analytics aggregation not started: %s', e));
+   146	  void startShiftReset().catch((e) => log.warning('shift reset loop not started: %s', e));
+   147	}
+   148	
+   149	export function stopBackgroundJobs(): void {
+   150	  for (const t of timers.splice(0)) {
+   151	    clearTimeout(t);
+   152	    clearInterval(t);
+   153	  }
+   154	  started = false;
+   155	  void import('./analytics')
+   156	    .then((m) => {
+   157	      const stop = (m as { stopAggregationLoop?: () => void }).stopAggregationLoop;
+   158	      if (typeof stop === 'function') stop();
+   159	    })
+   160	    .catch(() => undefined);
+   161	}
+
+===== FILE: backend/src/api/routing.ts =====
+     1	/**
+     2	 * Route declarations for every controller: method decorators that answer 200 by default
+     3	 * (FastAPI's default; Nest's POST default is 201) and @Auth, the one place a route says who
+     4	 * may call it.
+     5	 *
+     6	 * Deny by default: every route must carry exactly one @Auth policy. assertEveryRouteHasPolicy()
+     7	 * runs at startup and refuses to boot when one is missing, so a forgotten check is a crash on
+     8	 * deploy rather than an open endpoint.
+     9	 *
+    10	 *   'public'                 no credential (the handler may still check one itself)
+    11	 *   'user'                   get_current_user
+    12	 *   'admin'                  require_admin
+    13	 *   'supervisor'             admin or supervisor
+    14	 *   'loopback'               require_loopback (dialplan CURLs on 127.0.0.1)
+    15	 *   { scope: 'calls:read' }  require_scope("calls:read"): an API key with the scope, or any JWT
+    16	 *   { apiKey: 'extension-config:read' }  an API key with the scope, never a JWT
+    17	 */
+    18	
+    19	import {
+    20	  applyDecorators,
+    21	  CanActivate,
+    22	  Delete as NestDelete,
+    23	  ExecutionContext,
+    24	  Get as NestGet,
+    25	  HttpCode,
+    26	  Injectable,
+    27	  Patch as NestPatch,
+    28	  Post as NestPost,
+    29	  Put as NestPut,
+    30	  SetMetadata,
+    31	} from '@nestjs/common';
+    32	import { DiscoveryService, MetadataScanner, Reflector } from '@nestjs/core';
+    33	import type { Request } from 'express';
+    34	import {
+    35	  getCurrentUser,
+    36	  Principal,
+    37	  principalOf,
+    38	  requireAdmin,
+    39	  requireApiKey,
+    40	  requireScope,
+    41	  requireSupervisor,
+    42	} from '../core/security';
+    43	import { clientHost } from './client-host';
+    44	import { HttpError } from './http-error';
+    45	
+    46	export { clientHost } from './client-host';
+    47	
+    48	export type AuthPolicy =
+    49	  | 'public'
+    50	  | 'user'
+    51	  | 'admin'
+    52	  | 'supervisor'
+    53	  | 'loopback'
+    54	  | { scope: string }
+    55	  | { apiKey: string };
+    56	
+    57	export const AUTH_POLICY = 'opdesk:auth-policy';
+    58	
+    59	/** Declares who may call the route. Exactly one per handler. */
+    60	export const Auth = (policy: AuthPolicy) => SetMetadata(AUTH_POLICY, policy);
+    61	
+    62	interface RouteOptions {
+    63	  /** status_code=... on the FastAPI decorator. */
+    64	  status?: number;
+    65	}
+    66	
+    67	const route =
+    68	  (decorator: (path?: string | string[]) => MethodDecorator) =>
+    69	  (path: string, opts: RouteOptions = {}) =>
+    70	    applyDecorators(decorator(path), HttpCode(opts.status ?? 200));
+    71	
+    72	export const Get = route(NestGet);
+    73	export const Post = route(NestPost);
+    74	export const Put = route(NestPut);
+    75	export const Patch = route(NestPatch);
+    76	export const Delete = route(NestDelete);
+    77	
+    78	/**
+    79	 * Refuse anything but this box. The /api/internal/ endpoints are called by the dialplan's
+    80	 * CURL() on 127.0.0.1 and carry no JWT, so this check is their only guard.
+    81	 */
+    82	export function requireLoopback(req: Request): void {
+    83	  const host = clientHost(req) ?? '';
+    84	  if (host !== '127.0.0.1' && host !== '::1') throw new HttpError(403, 'Loopback only');
+    85	}
+    86	
+    87	/** The principal the route's @Auth guard resolved. Throws on a public route (a bug). */
+    88	export function principal(req: Request): Principal {
+    89	  const p = principalOf(req);
+    90	  if (!p) throw new Error(`no principal on ${req.method} ${req.path}: the route is not behind an authenticating @Auth policy`);
+    91	  return p;
+    92	}
+    93	
+    94	/** Runs the route's @Auth policy before the handler (FastAPI resolved Depends() first too). */
+    95	@Injectable()
+    96	export class AuthGuard implements CanActivate {
+    97	  constructor(private readonly reflector: Reflector) {}
+    98	
+    99	  async canActivate(context: ExecutionContext): Promise<boolean> {
+   100	    if (context.getType() !== 'http') return true;
+   101	    const req = context.switchToHttp().getRequest<Request>();
+   102	    const policy = this.reflector.get<AuthPolicy | undefined>(AUTH_POLICY, context.getHandler());
+   103	    if (policy === undefined) {
+   104	      // Unreachable once assertEveryRouteHasPolicy() has run; deny rather than allow.
+   105	      throw new HttpError(500, 'Route has no auth policy');
+   106	    }
+   107	    if (typeof policy === 'object') {
+   108	      if ('scope' in policy) await requireScope(req, policy.scope);
+   109	      else await requireApiKey(req, policy.apiKey);
+   110	      return true;
+   111	    }
+   112	    switch (policy) {
+   113	      case 'public':
+   114	        return true;
+   115	      case 'user':
+   116	        await getCurrentUser(req);
+   117	        return true;
+   118	      case 'admin':
+   119	        await requireAdmin(req);
+   120	        return true;
+   121	      case 'supervisor':
+   122	        await requireSupervisor(req);
+   123	        return true;
+   124	      case 'loopback':
+   125	        requireLoopback(req);
+   126	        return true;
+   127	    }
+   128	  }
+   129	}
+   130	
+   131	/** Startup check: every controller handler declares an @Auth policy. */
+   132	@Injectable()
+   133	export class RoutePolicyCheck {
+   134	  constructor(
+   135	    private readonly discovery: DiscoveryService,
+   136	    private readonly scanner: MetadataScanner,
+   137	    private readonly reflector: Reflector,
+   138	  ) {}
+   139	
+   140	  assertEveryRouteHasPolicy(): void {
+   141	    const missing: string[] = [];
+   142	    for (const wrapper of this.discovery.getControllers()) {
+   143	      const instance = wrapper.instance as Record<string, unknown> | undefined;
+   144	      if (!instance) continue;
+   145	      const proto = Object.getPrototypeOf(instance) as object;
+   146	      for (const name of this.scanner.getAllMethodNames(proto)) {
+   147	        const handler = (proto as Record<string, unknown>)[name] as object;
+   148	        const isRoute = Reflect.getMetadata('path', handler) !== undefined;
+   149	        if (isRoute && this.reflector.get(AUTH_POLICY, handler as () => unknown) === undefined) {
+   150	          missing.push(`${wrapper.name}.${name}`);
+   151	        }
+   152	      }
+   153	    }
+   154	    if (missing.length) throw new Error(`Routes without an @Auth policy (deny by default): ${missing.join(', ')}`);
+   155	  }
+   156	}
+
+===== FILE: backend/src/api/routes/ws.ts =====
+     1	/**
+     2	 * The /ws WebSocket: live state stream and client commands (api-contract.md §5).
+     3	 *
+     4	 * Nest does not route WebSockets, so main.ts calls attachWebSocket(server) with the HTTP
+     5	 * server; it answers the upgrade for `/ws` only (nginx sends /sip-ws straight to Asterisk).
+     6	 *
+     7	 * Handshake (OpDesk's, unchanged): the server accepts at once; the JWT comes from
+     8	 * `?token=` (third-party clients; an invalid one closes 4001) or, when there is none, from
+     9	 * the FIRST frame `{"token": "<jwt>"}` / `{"auth_token": "<jwt>"}` within 10 s (what the
+    10	 * web UI sends). Anything else closes with 4001, which the UI treats as "log in again".
+    11	 * API keys are not accepted here. The scope is resolved once per connection.
+    12	 *
+    13	 * Server -> client frames: initial_state, state_update, action_result {action, success,
+    14	 * message?}, error {message}, call_notification_new {extension}, call_outcome
+    15	 * {extension, status, linkedid}, presence_changed_by {extension, by, action, status,
+    16	 * reason_code, enabled} (to the agent whose presence a supervisor just changed).
+    17	 */
+    18	
+    19	import type { IncomingMessage, Server as HttpServer } from 'http';
+    20	import type { Server as HttpsServer } from 'https';
+    21	import type { Duplex } from 'stream';
+    22	import { WebSocket, WebSocketServer, type RawData } from 'ws';
+    23	import { getBridge, liveExtensions, liveQueues, type LiveScope } from '../../core/event-bridge';
+    24	import { getLogger, pyStr } from '../../core/logger';
+    25	import { createTask, nowIso, truthy } from '../../core/py';
+    26	import { runtime } from '../../core/runtime';
+    27	import { recordAudit } from '../../core/audit';
+    28	import { canControlExtension, filterLiveState, isUnrestricted } from '../../core/scope';
+    29	import { authenticateWsToken, type Principal } from '../../core/security';
+    30	import * as dbm from '../../db/db-manager';
+    31	import { extFromInterface, normalizeInterface, sameNumber, type AMIExtensionsMonitor } from '../../services/ami';
+    32	import { NOT_READY_REASON_ERROR } from '../../services/agent-state';
+    33	import { reloadExtensions } from '../../services/extensions-sync';
+    34	
+    35	const log = getLogger('api.routes.ws');
+    36	
+    37	export const WS_CLOSE_TOKEN = 4001;
+    38	const AUTH_FRAME_TIMEOUT_SECONDS = 10;
+    39	const WS_MAX_SIZE = 16 * 1024 * 1024;
+    40	const WS_PING_INTERVAL_MS = 20_000;
+    41	
+    42	// ---------------------------------------------------------------------------
+    43	// Frames in order, with a timeout for the auth frame
+    44	// ---------------------------------------------------------------------------
+    45	class Disconnected extends Error {}
+    46	class ReceiveTimeout extends Error {}
+    47	
+    48	/** The socket's incoming text frames in order (a binary frame yields null). */
+    49	export class Inbox {
+    50	  private frames: (string | null)[] = [];
+    51	  private waiters: { resolve: (f: string | null) => void; reject: (e: Error) => void }[] = [];
+    52	  private closed = false;
+    53	
+    54	  constructor(ws: WebSocket) {
+    55	    ws.on('message', (data: RawData, isBinary: boolean) => this.push(isBinary ? null : rawToString(data)));
+    56	    ws.on('close', () => {
+    57	      this.closed = true;
+    58	      for (const w of this.waiters.splice(0)) w.reject(new Disconnected());
+    59	    });
+    60	  }
+    61	
+    62	  private push(frame: string | null): void {
+    63	    const w = this.waiters.shift();
+    64	    if (w) w.resolve(frame);
+    65	    else this.frames.push(frame);
+    66	  }
+    67	
+    68	  receive(timeoutSeconds: number | null = null): Promise<string | null> {
+    69	    if (this.frames.length) return Promise.resolve(this.frames.shift()!);
+    70	    if (this.closed) return Promise.reject(new Disconnected());
+    71	    return new Promise((resolve, reject) => {
+    72	      let timer: NodeJS.Timeout | null = null;
+    73	      const waiter = {
+    74	        resolve: (f: string | null) => {
+    75	          if (timer) clearTimeout(timer);
+    76	          resolve(f);
+    77	        },
+    78	        reject: (e: Error) => {
+    79	          if (timer) clearTimeout(timer);
+    80	          reject(e);
+    81	        },
+    82	      };
+    83	      this.waiters.push(waiter);
+    84	      if (timeoutSeconds !== null) {
+    85	        timer = setTimeout(() => {
+    86	          this.waiters = this.waiters.filter((x) => x !== waiter);
+    87	          reject(new ReceiveTimeout());
+    88	        }, timeoutSeconds * 1000);
+    89	      }
+    90	    });
+    91	  }
+    92	}
+    93	
+    94	function rawToString(data: RawData): string {
+    95	  if (Array.isArray(data)) return Buffer.concat(data).toString('utf8');
+    96	  if (data instanceof ArrayBuffer) return Buffer.from(data).toString('utf8');
+    97	  return data.toString('utf8');
+    98	}
+    99	
+   100	/** urllib.parse.unquote (no '+' -> space). */
+   101	export function unquote(s: string): string {
+   102	  try {
+   103	    return decodeURIComponent(s);
+   104	  } catch {
+   105	    return s;
+   106	  }
+   107	}
+   108	
+   109	function isDict(x: unknown): x is Record<string, unknown> {
+   110	  return typeof x === 'object' && x !== null && !Array.isArray(x);
+   111	}
+   112	
+   113	function get(d: Record<string, unknown>, k: string, fallback: unknown = null): unknown {
+   114	  return Object.prototype.hasOwnProperty.call(d, k) && d[k] !== undefined ? d[k] : fallback;
+   115	}
+   116	
+   117	function closeSocket(ws: WebSocket, code: number): void {
+   118	  if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close(code);
+   119	}
+   120	
+   121	/** Token -> Principal, or null when it is missing / invalid / expired. */
+   122	export async function wsAuthenticate(token: unknown): Promise<Principal | null> {
+   123	  if (!truthy(token) || typeof token !== 'string') return null;
+   124	  try {
+   125	    return (await authenticateWsToken(token)) || null;
+   126	  } catch {
+   127	    return null;
+   128	  }
+   129	}
+   130	
+   131	/** The per-connection scope: role, own extension, HISTORY and LIVE lists. */
+   132	export function scopeFromPrincipal(p: Principal): LiveScope {
+   133	  return {
+   134	    user_id: p.id,
+   135	    username: p.username,
+   136	    role: p.role,
+   137	    extension: p.extension ? String(p.extension) : null,
+   138	    monitor_modes: p.monitor_modes,
+   139	    allowed_agent_extensions: p.allowed_agent_extensions,
+   140	    allowed_queue_names: p.allowed_queue_names,
+   141	    live_agent_extensions: p.live_agent_extensions,
+   142	    live_queue_names: p.live_queue_names,
+   143	    history_windows: p.history_windows,
+   144	    control_agent_extensions: p.control_agent_extensions,
+   145	    presence_only: p.presence_only,
+   146	  };
+   147	}
+   148	
+   149	// ---------------------------------------------------------------------------
+   150	// Scope checks
+   151	// ---------------------------------------------------------------------------
+   152	/** May this connection SEE `ext` live? */
+   153	export function scopeCanAccessExtension(scope: LiveScope | null | undefined, ext: unknown): boolean {
+   154	  const allowed = liveExtensions(scope);
+   155	  if (allowed === null) return true;
+   156	  const e = pyStr(ext).trim();
+   157	  return allowed.includes(e) || (!!scope?.extension && String(scope.extension) === e);
+   158	}
+   159	
+   160	/** May this connection SEE `queue` live? */
+   161	export function scopeCanAccessQueue(scope: LiveScope | null | undefined, queue: unknown): boolean {
+   162	  const allowed = liveQueues(scope);
+   163	  return allowed === null || allowed.includes(pyStr(queue).trim());
+   164	}
+   165	
+   166	/**
+   167	 * Control actions on an extension (hangup, transfer, take_over, agent_*). Agents may VIEW
+   168	 * their group but CONTROL only their own extension; supervisors the extensions of their
+   169	 * assignments that allow control (a view-only one lets them watch and listen, not act);
+   170	 * admins everything.
+   171	 */
+   172	export function scopeCanControlExtension(scope: LiveScope | null | undefined, ext: unknown): boolean {
+   173	  return canControlExtension(scope, ext);
+   174	}
+   175	
+   176	/**
+   177	 * Queue membership actions (add/remove/pause/unpause) on member `iface` of `queue`.
+   178	 * Agents may only act on their OWN member (any interface form) of a queue they can see;
+   179	 * supervisors on a member of their own team in a queue in scope (an agent of another group who
+   180	 * also serves the queue is not theirs to pause or remove); admins anywhere.
+   181	 */
+   182	export function scopeCanControlQueueMember(scope: LiveScope | null | undefined, queue: unknown, iface: unknown): boolean {
+   183	  if (scope && scope.role === 'agent') {
+   184	    const own = String(scope.extension || '').trim();
+   185	    if (!own || extFromInterface(pyStr(iface)) !== own) return false;
+   186	    return scopeCanAccessQueue(scope, queue);
+   187	  }
+   188	  // Unrestricted scopes pass the extension check whatever the interface.
+   189	  return scopeCanAccessQueue(scope, queue) && (isUnrestricted(scope) || canControlExtension(scope, extFromInterface(pyStr(iface))));
+   190	}
+   191	
+   192	/**
+   193	 * The extension whose call a transfer / take-over `source` belongs to, when this connection
+   194	 * may move it; null otherwise. The source is either an extension the connection controls,
+   195	 * or the party (an outside caller, a colleague) talking to such an extension's call. `ext`
+   196	 * names that extension (the Active Calls row); without it the controlled extensions on a
+   197	 * call with `source` are searched.
+   198	 */
+   199	export function transferSourceOwner(
+   200	  scope: LiveScope | null | undefined,
+   201	  monitor: AMIExtensionsMonitor,
+   202	  source: string,
+   203	  ext = '',
+   204	): string | null {
+   205	  const s = source.trim();
+   206	  const e = ext.trim();
+   207	  if (!s) return null;
+   208	  if (!e || e === s) {
+   209	    if (scopeCanControlExtension(scope, s)) return s;
+   210	    if (e) return null;
+   211	  }
+   212	  const talksTo = (owner: string) => {
+   213	    const peer = monitor.callPeerOf(owner);
+   214	    return !!peer && sameNumber(peer, s);
+   215	  };
+   216	  if (e) return scopeCanControlExtension(scope, e) && talksTo(e) ? e : null;
+   217	  for (const owner of monitor.activeCalls.keys()) {
+   218	    if (scopeCanControlExtension(scope, owner) && talksTo(owner)) return owner;
+   219	  }
+   220	  return null;
+   221	}
+   222	
+   223	/**
+   224	 * Why this connection may not start `mode` (listen / whisper / barge) on `target` from
+   225	 * `supervisor`, or null when it may. Agents never supervise; the mode must be one the user
+   226	 * was granted; the spy leg rings the user's OWN extension (an admin may also ring another
+   227	 * extension of the PBX), so nobody can make a colleague's phone eavesdrop.
+   228	 */
+   229	export function supervisionRefusal(
+   230	  scope: LiveScope | null | undefined,
+   231	  monitor: AMIExtensionsMonitor,
+   232	  mode: string,
+   233	  supervisor: string,
+   234	  target: string,
+   235	): string | null {
+   236	  if (!scope || scope.role === 'agent') return 'Agents cannot supervise calls';
+   237	  const modes = Array.isArray(scope.monitor_modes) ? (scope.monitor_modes as string[]) : [];
+   238	  if (!modes.includes(mode)) return `Not allowed to ${mode}`;
+   239	  if (!/^[0-9]+$/.test(supervisor)) return 'Your extension must be a number';
+   240	  const own = String(scope.extension || '').trim();
+   241	  if (supervisor !== own && !(scope.role === 'admin' && monitor.monitored.has(supervisor))) {
+   242	    return 'Supervise from your own extension';
+   243	  }
+   244	  // Seeing the extension is enough: a view-only assignment still lets them listen (per the
+   245	  // modes above), it never lets them act on the call.
+   246	  if (!scopeCanAccessExtension(scope, target) || scope.presence_only) return 'Not allowed to monitor this extension';
+   247	  return null;
+   248	}
+   249	
+   250	/** A queue member interface naming one extension: `<TECH>/<ext>` or `Local/<ext>@<context>[/n]`. */
+   251	export function isExtensionInterface(iface: string): boolean {
+   252	  return /^(PJSIP|SIP|IAX2|DAHDI)\/[0-9]{2,6}$/i.test(iface) || /^Local\/[0-9]{2,6}@[A-Za-z0-9_-]+(\/n)?$/i.test(iface);
+   253	}
+   254	
+   255	/**
+   256	 * The Redirect target of a transfer: the client may only pick among the PBX's own dial
+   257	 * contexts (the AMI context, from-internal and the click-to-call context), and a numeric
+   258	 * priority. null when what the client sent is not one of those.
+   259	 */
+   260	export async function transferTarget(
+   261	  monitor: AMIExtensionsMonitor,
+   262	  context: unknown,
+   263	  priority: unknown,
+   264	): Promise<{ context: string | null; priority: string } | null> {
+   265	  const prio = priority === null || priority === undefined || priority === '' ? '1' : pyStr(priority).trim();
+   266	  if (!/^[1-9][0-9]{0,2}$/.test(prio)) return null;
+   267	  const ctx = context === null || context === undefined ? '' : pyStr(context).trim();
+   268	  if (!ctx) return { context: null, priority: prio };
+   269	  const allowed = new Set([monitor.context, 'from-internal']);
+   270	  try {
+   271	    const c2c = await dbm.getSetting('CLICK_TO_CALL_CONTEXT', process.env.CLICK_TO_CALL_CONTEXT || 'from-internal');
+   272	    if (c2c) allowed.add(String(c2c).trim());
+   273	  } catch (e) {
+   274	    log.debug('click-to-call context lookup failed: %s', e);
+   275	  }
+   276	  return allowed.has(ctx) ? { context: ctx, priority: prio } : null;
+   277	}
+   278	
+   279	// ---------------------------------------------------------------------------
+   280	// Server wiring
+   281	// ---------------------------------------------------------------------------
+   282	let attached: WebSocketServer | null = null;
+   283	
+   284	/** Close every /ws connection with 1012 (service restart) on shutdown. */
+   285	export function closeWebSockets(): void {
+   286	  if (!attached) return;
+   287	  for (const client of attached.clients) {
+   288	    try {
+   289	      client.close(1012, 'Service restart');
+   290	    } catch {
+   291	      client.terminate();
+   292	    }
+   293	  }
+   294	  attached.close();
+   295	  attached = null;
+   296	}
+   297	
+   298	export function attachWebSocket(server: HttpServer | HttpsServer): WebSocketServer {
+   299	  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: true, maxPayload: WS_MAX_SIZE });
+   300	  server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+   301	    const url = req.url ?? '/';
+   302	    const q = url.indexOf('?');
+   303	    const pathname = q >= 0 ? url.slice(0, q) : url;
+   304	    if (pathname !== '/ws' && pathname !== '/ws/') return;
+   305	    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+   306	  });
+   307	  wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
+   308	    keepAlive(ws);
+   309	    createTask(serveConnection(ws, req));
+   310	  });
+   311	  attached = wss;
+   312	  return wss;
+   313	}
+   314	
+   315	function keepAlive(ws: WebSocket): void {
+   316	  let alive = true;
+   317	  ws.on('pong', () => {
+   318	    alive = true;
+   319	  });
+   320	  const timer = setInterval(() => {
+   321	    if (!alive) {
+   322	      ws.terminate();
+   323	      return;
+   324	    }
+   325	    alive = false;
+   326	    try {
+   327	      ws.ping();
+   328	    } catch {
+   329	      // closing
+   330	    }
+   331	  }, WS_PING_INTERVAL_MS);
+   332	  timer.unref();
+   333	  ws.on('close', () => clearInterval(timer));
+   334	}
+   335	
+   336	export async function serveConnection(ws: WebSocket, req: IncomingMessage): Promise<void> {
+   337	  ws.on('error', (e) => log.debug('WebSocket transport error: %s', e));
+   338	  try {
+   339	    await websocketEndpoint(ws, req);
+   340	  } catch (e) {
+   341	    log.error('WebSocket handler failed: %s', e);
+   342	  }
+   343	}
+   344	
+   345	/** Token from `?token=` (raw query parsed by hand, as the Python did). */
+   346	export function queryToken(url: string): string | null {
+   347	  const qi = url.indexOf('?');
+   348	  if (qi < 0) return null;
+   349	  for (const part of url.slice(qi + 1).split('&')) {
+   350	    if (part.startsWith('token=')) return unquote(part.slice(6).trim()) || null;
+   351	  }
+   352	  return null;
+   353	}
+   354	
+   355	export async function websocketEndpoint(websocket: WebSocket, request: IncomingMessage): Promise<void> {
+   356	  const inbox = new Inbox(websocket); // before any await: no frame may be missed
+   357	  let token: string | null = queryToken(request.url ?? '');
+   358	  let principal: Principal | null = null;
+   359	  if (token) {
+   360	    principal = await wsAuthenticate(token);
+   361	    if (!principal) {
+   362	      closeSocket(websocket, WS_CLOSE_TOKEN);
+   363	      return;
+   364	    }
+   365	  } else {
+   366	    try {
+   367	      const data = await inbox.receive(AUTH_FRAME_TIMEOUT_SECONDS);
+   368	      const msg: unknown = data === null ? null : JSON.parse(data);
+   369	      if (isDict(msg)) {
+   370	        const t = get(msg, 'token') || get(msg, 'auth_token');
+   371	        token = typeof t === 'string' ? t : null;
+   372	      }
+   373	    } catch (e) {
+   374	      if (e instanceof Disconnected) return;
+   375	      // timeout / invalid JSON -> 4001 below
+   376	    }
+   377	    principal = token ? await wsAuthenticate(token) : null;
+   378	    if (!principal) {
+   379	      closeSocket(websocket, WS_CLOSE_TOKEN);
+   380	      return;
+   381	    }
+   382	  }
+   383	
+   384	  const scope = scopeFromPrincipal(principal);
+   385	  await runtime.manager.connect(websocket, scope as never);
+   386	  try {
+   387	    const bridge = getBridge();
+   388	    if (bridge) {
+   389	      const state = await bridge.getCurrentState(liveExtensions(scope), liveQueues(scope));
+   390	      await runtime.manager.sendPersonal(websocket, { type: 'initial_state', data: filterLiveState(scope, state), timestamp: nowIso() });
+   391	    }
+   392	    for (;;) {
+   393	      const data = await inbox.receive();
+   394	      let message: unknown;
+   395	      try {
+   396	        if (data === null) throw new SyntaxError('binary frame');
+   397	        message = JSON.parse(data);
+   398	      } catch {
+   399	        await runtime.manager.sendPersonal(websocket, { type: 'error', message: 'Invalid JSON' });
+   400	        continue;
+   401	      }
+   402	      // Auth frames after authentication are ignored.
+   403	      if (isDict(message) && (truthy(get(message, 'token')) || get(message, 'action') === 'auth')) continue;
+   404	      await handleClientMessage(websocket, message);
+   405	    }
+   406	  } catch (e) {
+   407	    if (!(e instanceof Disconnected)) {
+   408	      const errMsg = pyStr(e).toLowerCase();
+   409	      if (!errMsg.includes('close') && !errMsg.includes('disconnect') && !errMsg.includes('not connected')) {
+   410	        log.error(`WebSocket error: ${pyStr(e)}`);
+   411	      }
+   412	    }
+   413	  } finally {
+   414	    await runtime.manager.disconnect(websocket);
+   415	  }
+   416	}
+   417	
+   418	// ---------------------------------------------------------------------------
+   419	// Client commands
+   420	// ---------------------------------------------------------------------------
+   421	type Send = (msg: Record<string, unknown>) => Promise<unknown>;
+   422	
+   423	function actionResult(action: string, success: boolean, message?: string | null): Record<string, unknown> {
+   424	  const out: Record<string, unknown> = { type: 'action_result', action, success };
+   425	  if (message !== undefined && message !== null) out.message = message;
+   426	  return out;
+   427	}
+   428	
+   429	/**
+   430	 * Audit a live action on someone else's extension or call (allowed or refused). Acting on
+   431	 * one's own phone is not recorded; supervision always is.
+   432	 */
+   433	function auditLive(scope: LiveScope, action: string, target: string, allowed: boolean, detail?: Record<string, unknown>): void {
+   434	  const own = String(scope.extension || '').trim();
+   435	  const supervise = action === 'listen' || action === 'whisper' || action === 'barge';
+   436	  if (!supervise && target && target === own) return;
+   437	  recordAudit(allowed ? 'live' : 'denied', 'live_action', { extension: scope.extension, username: scope.username as string, user_id: scope.user_id as number }, {
+   438	    entityId: target || null,
+   439	    summary: `WS ${action} ${target}`,
+   440	    detail: { action, target, allowed, ...(detail ?? {}) },
+   441	  });
+   442	}
+   443	
+   444	async function broadcastNow(): Promise<void> {
+   445	  const bridge = getBridge();
+   446	  if (bridge) await bridge.broadcastStateNow();
+   447	}
+   448	
+   449	/** Handle one client command. Scope is enforced per action. */
+   450	export async function handleClientMessage(websocket: WebSocket, message: unknown): Promise<void> {
+   451	  const send: Send = (msg) => runtime.manager.sendPersonal(websocket, msg);
+   452	  const monitor = runtime.monitor;
+   453	  if (!monitor || !monitor.connected) {
+   454	    await send({ type: 'error', message: 'Not connected to AMI' });
+   455	    return;
+   456	  }
+   457	  const scope = runtime.manager.getScope(websocket) as LiveScope;
+   458	  const m: Record<string, unknown> = isDict(message) ? message : {};
+   459	  const action = pyStr(get(m, 'action', '') ?? '');
+   460	
+   461	  try {
+   462	    switch (action) {
+   463	      case 'get_state': {
+   464	        const bridge = getBridge();
+   465	        if (bridge) {
+   466	          const state = await bridge.getCurrentState(liveExtensions(scope), liveQueues(scope));
+   467	          await send({ type: 'state_update', data: filterLiveState(scope, state), timestamp: nowIso() });
+   468	        }
+   469	        return;
+   470	      }
+   471	      case 'sync': {
+   472	        // It writes the agents and queues tables: an admin's action. Everyone else refreshes
+   473	        // the live state with sync_calls / sync_queues.
+   474	        if (scope.role !== 'admin') {
+   475	          await send(actionResult('sync', false, 'Only an admin can run a full sync'));
+   476	          return;
+   477	        }
+   478	        // Reconcile extensions with the PBX (refresh names; prune removed ones only when the
+   479	        // extension set really changed), then resync live status, calls and queues.
+   480	        await reloadExtensions(monitor);
+   481	        await monitor.loadDeviceTechs();
+   482	        await monitor.syncExtensionStatuses();
+   483	        await monitor.syncActiveCalls();
+   484	        await monitor.syncQueueStatus();
+   485	        await monitor.syncDndState();
+   486	        // New queues are added and names refreshed, never pruned: a queue missing from one
+   487	        // QueueStatus reply would take its group links with it.
+   488	        await dbm.syncQueuesFromList([...monitor.queues.keys()], await dbm.getQueueNamesFromDb());
+   489	        await send(actionResult('sync', true, 'Full sync completed'));
+   490	        return;
+   491	      }
+   492	      case 'sync_calls':
+   493	        await monitor.syncActiveCalls();
+   494	        await send(actionResult('sync_calls', true));
+   495	        return;
+   496	      case 'sync_queues':
+   497	        await monitor.syncQueueStatus();
+   498	        await send(actionResult('sync_queues', true));
+   499	        return;
+   500	      case 'listen':
+   501	      case 'whisper':
+   502	      case 'barge': {
+   503	        const supervisor = pyStr(get(m, 'supervisor', '') ?? '').trim();
+   504	        const target = pyStr(get(m, 'target', '') ?? '').trim();
+   505	        if (!supervisor || !target) return;
+   506	        const refusal = supervisionRefusal(scope, monitor, action, supervisor, target);
+   507	        auditLive(scope, action, target, !refusal, { supervisor, ...(refusal ? { reason: refusal } : {}) });
+   508	        if (refusal) {
+   509	          await send(actionResult(action, false, refusal));
+   510	          return;
+   511	        }
+   512	        // Not awaited: the result comes only once the supervisor's phone is answered (up to
+   513	        // SPY_RING_TIMEOUT), and this socket's other commands must not queue behind it.
+   514	        void (async () => {
+   515	          let result: boolean;
+   516	          let verb: string;
+   517	          if (action === 'listen') {
+   518	            result = await monitor.listenToCall(supervisor, target, scope.user_id as number | null);
+   519	            verb = 'listening to';
+   520	          } else if (action === 'whisper') {
+   521	            result = await monitor.whisperToCall(supervisor, target, scope.user_id as number | null);
+   522	            verb = 'whispering to';
+   523	          } else {
+   524	            result = await monitor.bargeIntoCall(supervisor, target, scope.user_id as number | null);
+   525	            verb = 'barging into';
+   526	          }
+   527	          await send(actionResult(action, result, `${result ? 'Started' : 'Failed to start'} ${verb} ${target}`));
+   528	        })().catch((e) => log.error(`${action} failed: ${pyStr(e)}`));
+   529	        return;
+   530	      }
+   531	      case 'hangup': {
+   532	        const target = pyStr(get(m, 'target', '') ?? '');
+   533	        if (!target) return;
+   534	        const mayHangup = scopeCanControlExtension(scope, target);
+   535	        auditLive(scope, 'hangup', target, mayHangup);
+   536	        if (!mayHangup) {
+   537	          await send(actionResult('hangup', false, 'Not allowed to control this extension'));
+   538	          return;
+   539	        }
+   540	        const result = await monitor.hangupCall(target);
+   541	        await send(actionResult('hangup', result, `${result ? 'Hangup requested' : 'Failed to hang up'} for ${target}`));
+   542	        if (result) await broadcastNow();
+   543	        return;
+   544	      }
+   545	      case 'transfer': {
+   546	        const source = pyStr(get(m, 'source', '') ?? '').trim();
+   547	        const destination = pyStr(get(m, 'destination', '') ?? '').trim();
+   548	        if (!source || !destination) {
+   549	          await send(actionResult('transfer', false, 'Source and destination required'));
+   550	          return;
+   551	        }
+   552	        const owner = transferSourceOwner(scope, monitor, source, pyStr(get(m, 'ext', '') ?? ''));
+   553	        auditLive(scope, 'transfer', owner ?? source, !!owner, { source, destination });
+   554	        if (!owner) {
+   555	          await send(actionResult('transfer', false, 'Not allowed to control this extension'));
+   556	          return;
+   557	        }
+   558	        const redirect = await transferTarget(monitor, get(m, 'context'), get(m, 'priority'));
+   559	        if (!redirect) {
+   560	          await send(actionResult('transfer', false, 'Transfer context not allowed'));
+   561	          return;
+   562	        }
+   563	        const result = await monitor.transferCall(source, destination, { ...redirect, owner });
+   564	        await send(actionResult('transfer', result, `${result ? 'Transfer requested' : 'Failed to transfer'} ${source} to ${destination}`));
+   565	        if (result) await broadcastNow();
+   566	        return;
+   567	      }
+   568	      case 'take_over': {
+   569	        const source = pyStr(get(m, 'source', '') ?? '').trim();
+   570	        const destination = String(scope.extension || '').trim();
+   571	        const owner = source ? transferSourceOwner(scope, monitor, source, pyStr(get(m, 'ext', '') ?? '')) : null;
+   572	        const redirect = await transferTarget(monitor, get(m, 'context'), get(m, 'priority'));
+   573	        if (source) auditLive(scope, 'take_over', owner ?? source, !!owner, { source });
+   574	        if (!source) {
+   575	          await send(actionResult('take_over', false, 'Source required'));
+   576	        } else if (!destination) {
+   577	          await send(actionResult('take_over', false, 'No extension assigned to your user; cannot take over'));
+   578	        } else if (!owner) {
+   579	          await send(actionResult('take_over', false, 'Not allowed to control this extension'));
+   580	        } else if (!redirect) {
+   581	          await send(actionResult('take_over', false, 'Transfer context not allowed'));
+   582	        } else {
+   583	          const result = await monitor.transferCall(source, destination, { ...redirect, owner });
+   584	          await send(actionResult('take_over', result,
+   585	            `${result ? 'Call transferred to you' : 'Failed to take over'} (${source} → ${destination})`));
+   586	          if (result) await broadcastNow();
+   587	        }
+   588	        return;
+   589	      }
+   590	      case 'queue_add':
+   591	      case 'queue_remove':
+   592	      case 'queue_pause':
+   593	      case 'queue_unpause':
+   594	        await handleQueueAction(action, m, scope, send);
+   595	        return;
+   596	      case 'agent_login':
+   597	      case 'agent_logout':
+   598	      case 'agent_set_status':
+   599	      case 'agent_wrapup_done':
+   600	        await handleAgentAction(action, m, scope, send);
+   601	        return;
+   602	      default:
+   603	        await send({ type: 'error', message: `Unknown action: ${action}` });
+   604	    }
+   605	  } catch (e) {
+   606	    log.error(`Error handling action ${action}: ${pyStr(e)}`);
+   607	    await send({ type: 'error', message: pyStr(e) });
+   608	  }
+   609	}
+   610	
+   611	async function handleQueueAction(action: string, m: Record<string, unknown>, scope: LiveScope, send: Send): Promise<void> {
+   612	  const monitor = runtime.monitor!;
+   613	  const queue = pyStr(get(m, 'queue', '') ?? '').trim();
+   614	  const raw = pyStr(get(m, 'interface', '') ?? '').trim();
+   615	  // A bare extension gets the device's real driver (SIP on a chan_sip Issabel extension).
+   616	  const iface = raw && !raw.includes('/') ? monitor.deviceInterface(raw) : normalizeInterface(raw);
+   617	  if (!queue || !iface) return;
+   618	  const mayManage = scopeCanControlQueueMember(scope, queue, iface);
+   619	  auditLive(scope, action, extFromInterface(iface) || iface, mayManage, { queue, interface: iface });
+   620	  if (!mayManage) {
+   621	    await send(actionResult(action, false, 'Not allowed to manage this queue'));
+   622	    return;
+   623	  }
+   624	  // A member is one extension's device, and one this connection can see: never a trunk,
+   625	  // an arbitrary Local channel or a dial string.
+   626	  if (action === 'queue_add' && (!isExtensionInterface(iface) || !scopeCanAccessExtension(scope, extFromInterface(iface)))) {
+   627	    await send(actionResult(action, false, `Not an extension interface: ${iface}`));
+   628	    return;
+   629	  }
+   630	  let success: boolean;
+   631	  let msg: string;
+   632	  if (action === 'queue_add') {
+   633	    const paused = truthy(get(m, 'paused', false));
+   634	    const reason = pyStr(get(m, 'reason', '') ?? '').trim();
+   635	    [success, msg] = await monitor.queueAdd(queue, iface, {
+   636	      penalty: Number(get(m, 'penalty', 0)) || 0,
+   637	      membername: pyStr(get(m, 'membername', '') ?? '') || null,
+   638	      paused,
+   639	      reason: paused && reason ? reason : null,
+   640	    });
+   641	    if (!success) msg = `Failed to add ${iface} to ${queue}: ${msg}`;
+   642	  } else if (action === 'queue_remove') {
+   643	    [success, msg] = await monitor.queueRemove(queue, iface);
+   644	    if (!success) msg = `Failed to remove ${iface} from ${queue}: ${msg}`;
+   645	  } else if (action === 'queue_pause') {
+   646	    const reason = pyStr(get(m, 'reason', '') ?? '').trim();
+   647	    [success, msg] = await monitor.queuePause(queue, iface, { paused: true, reason });
+   648	    if (!success) msg = `Failed to pause ${iface} in ${queue}: ${msg}`;
+   649	  } else {
+   650	    [success, msg] = await monitor.queueUnpause(queue, iface);
+   651	    if (!success) msg = `Failed to unpause ${iface} in ${queue}: ${msg}`;
+   652	  }
+   653	  await send(actionResult(action, success, msg));
+   654	  if (success) await broadcastNow();
+   655	}
+   656	
+   657	async function handleAgentAction(action: string, m: Record<string, unknown>, scope: LiveScope, send: Send): Promise<void> {
+   658	  // Self-service by default; `agent` / `target` lets a supervisor act on an agent in scope.
+   659	  const raw = get(m, 'agent') || get(m, 'target') || scope.extension || '';
+   660	  const target = pyStr(raw).trim();
+   661	  const agentState = runtime.agentState;
+   662	  if (!target) {
+   663	    await send(actionResult(action, false, 'No agent extension'));
+   664	    return;
+   665	  }
+   666	  if (!agentState) {
+   667	    await send(actionResult(action, false, 'Agent presence not available'));
+   668	    return;
+   669	  }
+   670	  if (!scopeCanControlExtension(scope, target)) {
+   671	    auditLive(scope, action, target, false, { status: pyStr(get(m, 'status', '') ?? '') || null });
+   672	    await send(actionResult(action, false, 'Not allowed to control this agent'));
+   673	    return;
+   674	  }
+   675	  const src = target !== String(scope.extension || '') ? 'supervisor' : 'ui';
+   676	  let result: [boolean, string];
+   677	  if (action === 'agent_login') {
+   678	    // Queue login only: availability follows the phone and is never changed here.
+   679	    result = await agentState.queueLogin(target, src);
+   680	  } else if (action === 'agent_logout') {
+   681	    result = await agentState.queueLogout(target, src);
+   682	  } else if (action === 'agent_wrapup_done') {
+   683	    result = await agentState.finishWrapup(target, src);
+   684	  } else {
+   685	    const status = pyStr(get(m, 'status', '') ?? '').trim();
+   686	    if (status === 'ready') result = await agentState.setReady(target, src);
+   687	    else if (status === 'not_ready') {
+   688	      const code = pyStr(get(m, 'reason_code', '') ?? '').trim();
+   689	      result = code ? await agentState.setNotReady(target, code, src) : [false, NOT_READY_REASON_ERROR];
+   690	    } else if (status === 'dnd') {
+   691	      // {enabled: false} turns it off; on is the default.
+   692	      const raw = get(m, 'enabled', true);
+   693	      result = await agentState.setDnd(target, raw === undefined || raw === null ? true : truthy(raw), src);
+   694	    } else if (status === 'dnd_off' || status === 'available') {
+   695	      // 'available' is the old "clear DND" of a plain extension.
+   696	      result = await agentState.setDnd(target, false, src);
+   697	    } else if (status === 'offline') {
+   698	      result = [false, 'Availability follows the phone: close the softphone (unregister) to go offline'];
+   699	    } else result = [false, 'Unknown status'];
+   700	  }
+   701	  await send(actionResult(action, result[0], result[1]));
+   702	  if (result[0]) await broadcastNow();
+   703	  if (result[0] && src === 'supervisor') noteSupervisorChange(action, m, scope, target);
+   704	}
+   705	
+   706	/**
+   707	 * A supervisor changed someone else's presence: tell that agent's screens (a toast) and
+   708	 * write an audit row (the HTTP audit middleware never sees a WebSocket action). Both are
+   709	 * best-effort and never fail the action that already succeeded.
+   710	 */
+   711	function noteSupervisorChange(action: string, m: Record<string, unknown>, scope: LiveScope, target: string): void {
+   712	  const status = pyStr(get(m, 'status', '') ?? '').trim() || null;
+   713	  const reasonCode = pyStr(get(m, 'reason_code', '') ?? '').trim() || null;
+   714	  const rawEnabled = get(m, 'enabled', undefined);
+   715	  const enabled = status === 'dnd' ? (rawEnabled === undefined || rawEnabled === null ? true : truthy(rawEnabled)) : null;
+   716	  const by = pyStr(scope.username ?? '') || String(scope.extension || '') || 'supervisor';
+   717	  const frame = { type: 'presence_changed_by', extension: target, by, action, status, reason_code: reasonCode, enabled };
+   718	  createTask((async () => {
+   719	    for (const ws of [...runtime.manager.activeConnections]) {
+   720	      const s = runtime.manager.getScope(ws) as LiveScope;
+   721	      if (String(s.extension || '').trim() === target) await runtime.manager.sendPersonal(ws, frame);
+   722	    }
+   723	  })());
+   724	  createTask(
+   725	    dbm.insertAuditLog('update', 'agent_presence', {
+   726	      actorExt: scope.extension ? String(scope.extension) : by,
+   727	      actorUserId: typeof scope.user_id === 'number' ? scope.user_id : null,
+   728	      entityId: target,
+   729	      summary: `WS ${action}${status ? ` ${status}` : ''} for ${target}`,
+   730	      detail: JSON.stringify({ action, status, reason_code: reasonCode, enabled }),
+   731	    }).then((ok) => { if (!ok) log.error('audit log write failed for %s on %s (audit record lost)', action, target); }),
+   732	  );
+   733	}
+
+===== FILE: backend/src/db/pool.ts =====
+     1	/**
+     2	 * MySQL access: one pool per database OpDesk talks to.
+     3	 *
+     4	 *   app   the OpDesk application database (DB_OpDesk, default "OpDesk")
+     5	 *   pbx   the FreePBX database (DB_NAME, default "asterisk")
+     6	 *   cdr   the CDR/CEL database (DB_CDR, default "asteriskcdrdb")
+     7	 *
+     8	 * Rows come back in the shapes the Python code relied on, because those shapes
+     9	 * reach the API and the dialplan unchanged:
+    10	 *   DATETIME/TIMESTAMP -> Date (naive server-local, as mysql-connector gave datetime)
+    11	 *   DATE               -> 'YYYY-MM-DD' string (Python's date, already isoformat)
+    12	 *   TIME               -> seconds as a number (Python's timedelta, which the API sent as seconds)
+    13	 *   DECIMAL            -> number
+    14	 *   JSON               -> the raw string (callers JSON.parse, as they json.loads'd)
+    15	 *
+    16	 * Queries use `?` placeholders. SQL is never built from input: identifiers that
+    17	 * vary come from an allowlist in the caller.
+    18	 */
+    19	
+    20	import * as mysql from 'mysql2/promise';
+    21	import type { FieldPacket, Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+    22	import type { Field, Next } from 'mysql2/typings/mysql/lib/parsers/typeCast';
+    23	import { env } from '../core/config';
+    24	import { isoformat } from '../core/py';
+    25	
+    26	/** A database row: column name -> value. Named once so "open shape" is a visible decision. */
+    27	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+    28	export type Row = Record<string, any>;
+    29	export type SqlValue = string | number | boolean | Date | Buffer | null | undefined | SqlValue[];
+    30	export type Params = SqlValue[];
+    31	export type DbName = 'app' | 'pbx' | 'cdr';
+    32	
+    33	/** Name of the OpDesk application database (also interpolated by cross-schema queries). */
+    34	export function appDbName(): string {
+    35	  return env('DB_OpDesk', 'OpDesk');
+    36	}
+    37	
+    38	/** The FreePBX database (DB_NAME). */
+    39	export function pbxDbName(): string {
+    40	  return env('DB_NAME', 'asterisk');
+    41	}
+    42	
+    43	/** The CDR/CEL database (DB_CDR). */
+    44	export function cdrDbName(): string {
+    45	  return env('DB_CDR', 'asteriskcdrdb');
+    46	}
+    47	
+    48	function typeCast(field: Field, next: Next): unknown {
+    49	  switch (field.type) {
+    50	    case 'DATE':
+    51	      return field.string();
+    52	    case 'TIME': {
+    53	      const v = field.string();
+    54	      if (v === null) return null;
+    55	      const m = /^(-)?(\d+):(\d{2}):(\d{2})(?:\.(\d+))?$/.exec(v);
+    56	      if (!m) return v;
+    57	      const secs = Number(m[2]) * 3600 + Number(m[3]) * 60 + Number(m[4]) + (m[5] ? Number(`0.${m[5]}`) : 0);
+    58	      return m[1] ? -secs : secs;
+    59	    }
+    60	    case 'JSON':
+    61	      return field.string('utf8');
+    62	    default:
+    63	      return next();
+    64	  }
+    65	}
+    66	
+    67	const pools = new Map<DbName, Pool>();
+    68	
+    69	function databaseFor(name: DbName): string {
+    70	  return name === 'app' ? appDbName() : name === 'pbx' ? pbxDbName() : cdrDbName();
+    71	}
+    72	
+    73	export function pool(name: DbName = 'app'): Pool {
+    74	  let p = pools.get(name);
+    75	  if (!p) {
+    76	    p = mysql.createPool({
+    77	      host: env('DB_HOST', 'localhost'),
+    78	      port: Number(env('DB_PORT', '3306')),
+    79	      user: env('DB_USER', 'root'),
+    80	      password: env('DB_PASSWORD', ''),
+    81	      database: databaseFor(name),
+    82	      connectionLimit: Number(env('DB_POOL_SIZE', '10')),
+    83	      waitForConnections: true,
+    84	      connectTimeout: 10_000,
+    85	      // Naive local times in and out, as mysql-connector-python did.
+    86	      timezone: 'local',
+    87	      dateStrings: false,
+    88	      decimalNumbers: true,
+    89	      supportBigNumbers: true,
+    90	      bigNumberStrings: false,
+    91	      charset: 'utf8mb4',
+    92	      // rowcount semantics of mysql-connector: affectedRows counts rows CHANGED, not matched.
+    93	      // Code like `if (res.affectedRows) return 'linked'` depends on it.
+    94	      flags: ['-FOUND_ROWS'],
+    95	      typeCast,
+    96	    });
+    97	    pools.set(name, p);
+    98	  }
+    99	  return p;
+   100	}
+   101	
+   102	/** Where a statement runs: a pool by name, or a connection already borrowed (transaction). */
+   103	export type Executor = DbName | Pool | PoolConnection;
+   104	
+   105	function on(target: Executor): Pool | PoolConnection {
+   106	  return typeof target === 'string' ? pool(target) : target;
+   107	}
+   108	
+   109	/** SELECT -> rows (cursor.fetchall() with dictionary=True). */
+   110	export async function query<T extends Row = Row>(sql: string, params: Params = [], target: Executor = 'app'): Promise<T[]> {
+   111	  const [rows] = (await on(target).query(sql, params)) as [RowDataPacket[], FieldPacket[]];
+   112	  return rows as T[];
+   113	}
+   114	
+   115	/** SELECT -> first row or null (cursor.fetchone()). */
+   116	export async function queryOne<T extends Row = Row>(sql: string, params: Params = [], target: Executor = 'app'): Promise<T | null> {
+   117	  const rows = await query<T>(sql, params, target);
+   118	  return rows.length ? rows[0] : null;
+   119	}
+   120	
+   121	/** INSERT/UPDATE/DELETE -> { insertId, affectedRows } (cursor.lastrowid / cursor.rowcount). */
+   122	export async function execute(sql: string, params: Params = [], target: Executor = 'app'): Promise<ResultSetHeader> {
+   123	  const [res] = (await on(target).query(sql, params)) as [ResultSetHeader, FieldPacket[]];
+   124	  return res;
+   125	}
+   126	
+   127	/** cursor.executemany: one statement over many parameter rows, on one connection. Returns rows affected. */
+   128	export async function executeMany(sql: string, rows: Params[], target: Executor = 'app'): Promise<number> {
+   129	  if (!rows.length) return 0;
+   130	  const run = async (conn: PoolConnection) => {
+   131	    let affected = 0;
+   132	    for (const r of rows) affected += (await execute(sql, r, conn)).affectedRows;
+   133	    return affected;
+   134	  };
+   135	  if (typeof target === 'string') return withConnection(run, target);
+   136	  if ('release' in target) return run(target as PoolConnection);
+   137	  return withConnection(run);
+   138	}
+   139	
+   140	/** Borrow one connection for statements that must share it (LAST_INSERT_ID, session variables). */
+   141	export async function withConnection<T>(fn: (conn: PoolConnection) => Promise<T>, db: DbName = 'app'): Promise<T> {
+   142	  const conn = await pool(db).getConnection();
+   143	  try {
+   144	    return await fn(conn);
+   145	  } finally {
+   146	    conn.release();
+   147	  }
+   148	}
+   149	
+   150	/** One transaction: commit when fn resolves, roll back when it throws (conn.commit()/rollback()). */
+   151	export async function withTransaction<T>(fn: (conn: PoolConnection) => Promise<T>, db: DbName = 'app'): Promise<T> {
+   152	  const conn = await pool(db).getConnection();
+   153	  try {
+   154	    await conn.beginTransaction();
+   155	    const out = await fn(conn);
+   156	    await conn.commit();
+   157	    return out;
+   158	  } catch (e) {
+   159	    try {
+   160	      await conn.rollback();
+   161	    } catch {
+   162	      /* the connection goes back to the pool either way */
+   163	    }
+   164	    throw e;
+   165	  } finally {
+   166	    conn.release();
+   167	  }
+   168	}
+   169	
+   170	/** True for an error raised by the MySQL driver or the connection (mysql.connector.Error). */
+   171	export function isDbError(e: unknown): e is Error & { code?: string; errno?: number; sqlMessage?: string } {
+   172	  if (!(e instanceof Error)) return false;
+   173	  const err = e as Error & { code?: unknown; errno?: unknown; sqlState?: unknown };
+   174	  return err.errno !== undefined || err.sqlState !== undefined || (typeof err.code === 'string' && /^(ER_|ECONN|ETIMEDOUT|PROTOCOL_)/.test(err.code));
+   175	}
+   176	
+   177	/** The MySQL error number (e.errno), e.g. 1062 for a duplicate key. */
+   178	export function dbErrno(e: unknown): number | undefined {
+   179	  return isDbError(e) ? e.errno : undefined;
+   180	}
+   181	
+   182	export async function closePools(): Promise<void> {
+   183	  await Promise.all([...pools.values()].map((p) => p.end().catch(() => undefined)));
+   184	  pools.clear();
+   185	}
+   186	
+   187	/** `?, ?, ?` for an IN (...) list of n values. */
+   188	export function placeholders(n: number): string {
+   189	  return Array.from({ length: n }, () => '?').join(', ');
+   190	}
+   191	
+   192	// ---------------------------------------------------------------------------
+   193	// Shared query helpers (db_manager's _clamp_limit / cursors / _keyset_page)
+   194	// ---------------------------------------------------------------------------
+   195	
+   196	// Server-side ceiling on any collection endpoint. An uncapped `limit` lets one
+   197	// request ask for the whole table.
+   198	export const MAX_PAGE_LIMIT = 500;
+   199	
+   200	export function clampLimit(limit: unknown, fallback = 200): number {
+   201	  let n: number;
+   202	  if (typeof limit === 'number') n = Math.trunc(limit);
+   203	  else if (typeof limit === 'string' && /^\s*[+-]?\d+\s*$/.test(limit)) n = parseInt(limit, 10);
+   204	  else return fallback;
+   205	  if (Number.isNaN(n)) return fallback;
+   206	  return Math.max(1, Math.min(n, MAX_PAGE_LIMIT));
+   207	}
+   208	
+   209	/** Opaque forward cursor carrying the sort-key values of the last row sent. */
+   210	export function encodeCursor(...parts: unknown[]): string {
+   211	  const raw = JSON.stringify(parts.map((p) => (p instanceof Date ? isoformat(p) : p)));
+   212	  return Buffer.from(raw, 'utf8').toString('base64url');
+   213	}
+   214	
+   215	/** Reverse of encodeCursor. null for absent or malformed cursors (degrades to page one). */
+   216	export function decodeCursor(cursor: string | null | undefined, arity: number): SqlValue[] | null {
+   217	  if (!cursor) return null;
+   218	  try {
+   219	    const parts: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+   220	    if (Array.isArray(parts) && parts.length === arity) return parts as SqlValue[];
+   221	  } catch {
+   222	    /* malformed cursor: first page */
+   223	  }
+   224	  return null;
+   225	}
+   226	
+   227	/** Escape LIKE metacharacters so "_" or "%" typed by a user matches literally. */
+   228	export function likeEscape(term: string): string {
+   229	  return term.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+   230	}
+   231	
+   232	/** A sort key: a column ("id", "t.id") or an [expression, row key] pair for a nullable column. */
+   233	export type KeysetKey = string | [expression: string, rowKey: string];
+   234	
+   235	export interface KeysetPage<T extends Row = Row> {
+   236	  items: T[];
+   237	  next_cursor: string | null;
+   238	}
+   239	
+   240	/**
+   241	 * One keyset-paginated query -> { items, next_cursor }. `keys` is the sort key and its
+   242	 * last element must be unique (id) or pages can stall on a tie. Over-fetches by one
+   243	 * row to learn whether a next page exists without a COUNT. `columns`, `table`,
+   244	 * `clauses` and `order` are fixed SQL from the caller, never request input.
+   245	 */
+   246	export async function keysetPage<T extends Row = Row>(
+   247	  target: Executor,
+   248	  columns: string,
+   249	  table: string,
+   250	  clauses: string[],
+   251	  params: Params,
+   252	  order: string,
+   253	  keys: KeysetKey[],
+   254	  limit: unknown,
+   255	  cursor: string | null | undefined,
+   256	  descending = false,
+   257	): Promise<KeysetPage<T>> {
+   258	  const lim = clampLimit(limit);
+   259	  const where = [...clauses];
+   260	  const args: Params = [...params];
+   261	  const parts: [string, string][] = keys.map((k) => (typeof k === 'string' ? [k, k.split('.').pop() as string] : k));
+   262	  const after = decodeCursor(cursor, parts.length);
+   263	  if (after) {
+   264	    const cmp = descending ? '<' : '>';
+   265	    where.push(`(${parts.map(([e]) => e).join(', ')}) ${cmp} (${placeholders(parts.length)})`);
+   266	    args.push(...after);
+   267	  }
+   268	  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+   269	  args.push(lim + 1);
+   270	  const rows = await query<T>(`SELECT ${columns} FROM ${table} ${whereSql} ORDER BY ${order} LIMIT ?`, args, target);
+   271	  const items = rows.slice(0, lim);
+   272	  let next: string | null = null;
+   273	  if (rows.length > lim && items.length) {
+   274	    const last = items[items.length - 1];
+   275	    next = encodeCursor(...parts.map(([, rk]) => last[rk]));
+   276	  }
+   277	  return { items, next_cursor: next };
+   278	}
+   279	
+   280	// errnos mysql-connector raised as IntegrityError: duplicate key, FK violations, NOT NULL.
+   281	const INTEGRITY_ERRNOS = new Set([1022, 1048, 1062, 1169, 1216, 1217, 1451, 1452, 1557, 1586, 1761, 1762]);
+   282	
+   283	/** `except mysql.connector.errors.IntegrityError` */
+   284	export function isIntegrityError(e: unknown): boolean {
+   285	  const n = dbErrno(e);
+   286	  return n !== undefined && INTEGRITY_ERRNOS.has(n);
+   287	}
+
+===== FILE: backend/src/db/migrate.ts =====
+     1	/**
+     2	 * Startup migration of the OpDesk application database.
+     3	 *
+     4	 * Python created only 8 of its tables at startup and ran schema.sql only when the whole
+     5	 * database was missing, so every upgraded install lacked whatever schema.sql gained
+     6	 * later (call_vad was never created on this box). Here every start converges the
+     7	 * database on backend/schema.sql instead:
+     8	 *
+     9	 *   1. the database itself, when the app user may create it (else the installer did);
+    10	 *   2. every CREATE TABLE IF NOT EXISTS of schema.sql, in file order (FK order);
+    11	 *   3. column changes, each guarded by information_schema (no ADD COLUMN IF NOT
+    12	 *      EXISTS on MariaDB 5.5), e.g. the device_tokens.platform 'web' widening;
+    13	 *   4. seeds: the admin account (only into an empty users table), the admin password
+    14	 *      override (.admin_init_hash / OPDESK_ADMIN_PASSWORD, as Python applied it), the
+    15	 *      default Not-Ready codes (only into an empty catalog), the __WRAPUP system code,
+    16	 *      fixed defaults, and server.py's 22 default settings plus its two rewrites.
+    17	 *
+    18	 * Each step is idempotent and fail-soft: a failing step is logged and the next one
+    19	 * still runs, as Python's init_* functions did. Only the app database is touched: no
+    20	 * DDL ever runs against `asterisk` or `asteriskcdrdb` (the app user has no such rights).
+    21	 */
+    22	
+    23	import * as dgram from 'node:dgram';
+    24	import * as fs from 'node:fs';
+    25	import * as os from 'node:os';
+    26	import * as path from 'node:path';
+    27	import * as bcrypt from 'bcryptjs';
+    28	import * as mysql from 'mysql2/promise';
+    29	import { BACKEND_DIR, env, envFlag } from '../core/config';
+    30	import { getLogger } from '../core/logger';
+    31	import { appDbName, dbErrno, execute, query, queryOne, withTransaction } from './pool';
+    32	import type { Executor } from './pool';
+    33	import { getSetting, setSetting } from './manager/platform';
+    34	import { DEFAULT_BREAK_WINDOW_SECS, DEFAULT_PAUSE_REASONS, SYSTEM_PAUSE_REASONS } from './manager/ops';
+    35	import { BCRYPT_ROUNDS } from './manager/users';
+    36	
+    37	const log = getLogger('db.migrate');
+    38	
+    39	/** backend/schema.sql: the single source of the table definitions. */
+    40	export const SCHEMA_FILE = path.join(BACKEND_DIR, 'schema.sql');
+    41	
+    42	/** Written by install.sh: a bcrypt hash for the admin account, read once and deleted. */
+    43	export const ADMIN_INIT_HASH_FILE = path.join(BACKEND_DIR, '.admin_init_hash');
+    44	
+    45	/** bcrypt of the default admin password shipped in OpDesk's original schema.sql. */
+    46	export const DEFAULT_ADMIN_PASSWORD_HASH = '$2b$12$BGZ/sGBqq7XxiC5MxVOlE.lsyU4Pkg1nVhs0VjEgzekDMUBiYx4PS';
+    47	
+    48	// ---------------------------------------------------------------------------
+    49	// schema.sql parsing
+    50	// ---------------------------------------------------------------------------
+    51	
+    52	/**
+    53	 * Split SQL text into statements: `-- ` / `#` line comments and block comments
+    54	 * are removed and `;` ends a statement, except inside quoted strings or identifiers
+    55	 * (which may hold `;` or `--`, e.g. a bcrypt hash or a color default).
+    56	 */
+    57	export function splitSqlStatements(sql: string): string[] {
+    58	  const out: string[] = [];
+    59	  let cur = '';
+    60	  let i = 0;
+    61	  const n = sql.length;
+    62	  while (i < n) {
+    63	    const c = sql[i];
+    64	    const next = sql[i + 1];
+    65	    if (c === "'" || c === '"' || c === '`') {
+    66	      let j = i + 1;
+    67	      while (j < n) {
+    68	        if (sql[j] === '\\' && c !== '`') {
+    69	          j += 2;
+    70	          continue;
+    71	        }
+    72	        if (sql[j] === c) {
+    73	          if (sql[j + 1] === c) {
+    74	            j += 2; // doubled quote
+    75	            continue;
+    76	          }
+    77	          break;
+    78	        }
+    79	        j++;
+    80	      }
+    81	      cur += sql.slice(i, j + 1);
+    82	      i = j + 1;
+    83	      continue;
+    84	    }
+    85	    // MySQL: "--" starts a comment only when followed by whitespace (or end of input).
+    86	    if ((c === '-' && next === '-' && (i + 2 >= n || /\s/.test(sql[i + 2]))) || c === '#') {
+    87	      while (i < n && sql[i] !== '\n') i++;
+    88	      continue;
+    89	    }
+    90	    if (c === '/' && next === '*') {
+    91	      const end = sql.indexOf('*/', i + 2);
+    92	      i = end === -1 ? n : end + 2;
+    93	      cur += ' ';
+    94	      continue;
+    95	    }
+    96	    if (c === ';') {
+    97	      if (cur.trim()) out.push(cur.trim());
+    98	      cur = '';
+    99	      i++;
+   100	      continue;
+   101	    }
+   102	    cur += c;
+   103	    i++;
+   104	  }
+   105	  if (cur.trim()) out.push(cur.trim());
+   106	  return out;
+   107	}
+   108	
+   109	export interface TableDdl {
+   110	  table: string;
+   111	  sql: string;
+   112	}
+   113	
+   114	/** The CREATE TABLE IF NOT EXISTS statements of a schema file, in file order. */
+   115	export function createTableStatements(sqlText: string): TableDdl[] {
+   116	  const out: TableDdl[] = [];
+   117	  for (const stmt of splitSqlStatements(sqlText)) {
+   118	    const m = /^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`?([A-Za-z0-9_]+)`?/i.exec(stmt);
+   119	    if (m) out.push({ table: m[1], sql: stmt });
+   120	  }
+   121	  return out;
+   122	}
+   123	
+   124	// ---------------------------------------------------------------------------
+   125	// Step 1: the database
+   126	// ---------------------------------------------------------------------------
+   127	
+   128	/**
+   129	 * Create the app database when it is missing and the app user may (its grant on
+   130	 * `OpDesk`.* allows it). When it may not, the installer is expected to have created it
+   131	 * as root; the failure is logged and the remaining steps report what is missing.
+   132	 */
+   133	async function ensureDatabase(): Promise<void> {
+   134	  const name = appDbName();
+   135	  if (!/^[A-Za-z0-9_$]+$/.test(name)) {
+   136	    log.error('❌ DB_OpDesk %s is not a plain database name; not creating it', name);
+   137	    return;
+   138	  }
+   139	  let conn: mysql.Connection | null = null;
+   140	  try {
+   141	    conn = await mysql.createConnection({
+   142	      host: env('DB_HOST', 'localhost'),
+   143	      port: Number(env('DB_PORT', '3306')),
+   144	      user: env('DB_USER', 'root'),
+   145	      password: env('DB_PASSWORD', ''),
+   146	      charset: 'utf8mb4',
+   147	      connectTimeout: 10_000,
+   148	    });
+   149	    const [rows] = (await conn.query('SHOW DATABASES LIKE ?', [name])) as [unknown[], unknown];
+   150	    if (rows.length) return;
+   151	    log.info('📋 %s database not found; creating it', name);
+   152	    await conn.query(`CREATE DATABASE IF NOT EXISTS \`${name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+   153	    log.info('✅ %s database created', name);
+   154	  } catch (e) {
+   155	    log.warning('⚠️  Could not check/create the %s database (assuming the installer created it): %s', name, e);
+   156	  } finally {
+   157	    await conn?.end().catch(() => undefined);
+   158	  }
+   159	}
+   160	
+   161	// ---------------------------------------------------------------------------
+   162	// Step 2: tables
+   163	// ---------------------------------------------------------------------------
+   164	
+   165	// errnos meaning "a referenced table is not there yet": retried after the first pass.
+   166	const FK_ERRNOS = new Set([1005, 1215, 1824]);
+   167	
+   168	/** Run every CREATE TABLE IF NOT EXISTS of schema.sql. Returns the tables that failed. */
+   169	export async function ensureTables(schemaText?: string | null): Promise<string[]> {
+   170	  let text = schemaText ?? null;
+   171	  if (text === null) {
+   172	    try {
+   173	      text = fs.readFileSync(SCHEMA_FILE, 'utf8');
+   174	    } catch (e) {
+   175	      log.error('❌ Schema file not readable (%s): %s', SCHEMA_FILE, e);
+   176	      return ['*'];
+   177	    }
+   178	  }
+   179	  const ddl = createTableStatements(text);
+   180	  const pending: TableDdl[] = [];
+   181	  for (const t of ddl) {
+   182	    try {
+   183	      await execute(t.sql);
+   184	    } catch (e) {
+   185	      // Retried once below; only an FK ordering problem is expected to clear by then.
+   186	      if (!FK_ERRNOS.has(dbErrno(e) ?? 0)) log.warning('⚠️  Could not create table %s: %s', t.table, e);
+   187	      pending.push(t);
+   188	    }
+   189	  }
+   190	  // A second pass for tables whose FK target failed or came later in the file.
+   191	  const failed: string[] = [];
+   192	  for (const t of pending) {
+   193	    try {
+   194	      await execute(t.sql);
+   195	    } catch (e) {
+   196	      log.error('❌ Could not create table %s: %s', t.table, e);
+   197	      failed.push(t.table);
+   198	    }
+   199	  }
+   200	  if (!failed.length) log.info('✅ %d tables present', ddl.length);
+   201	  return failed;
+   202	}
+   203	
+   204	// ---------------------------------------------------------------------------
+   205	// Step 3: guarded column changes
+   206	// ---------------------------------------------------------------------------
+   207	
+   208	export interface ColumnInfo {
+   209	  COLUMN_TYPE: string;
+   210	  IS_NULLABLE: string;
+   211	  COLUMN_DEFAULT: string | null;
+   212	}
+   213	
+   214	export interface ColumnGuard {
+   215	  table: string;
+   216	  column: string;
+   217	  /** Whether the change is needed, given the column as it is now (null = column missing). */
+   218	  needed: (col: ColumnInfo | null) => boolean;
+   219	  ddl: string;
+   220	  /** Statements run right after `ddl` succeeded (a backfill of the column it added). */
+   221	  then?: string[];
+   222	  why: string;
+   223	}
+   224	
+   225	/** A guard that adds `column` to `table` when it is missing. */
+   226	function addColumn(table: string, column: string, ddl: string, why: string, then?: string[]): ColumnGuard {
+   227	  return { table, column, needed: (col) => col === null, ddl, why, ...(then ? { then } : {}) };
+   228	}
+   229	
+   230	/**
+   231	 * Column changes for databases created by older schema files. Add new ones at the
+   232	 * end; each must be safe to re-check on every start. (An added column also goes into
+   233	 * the CREATE TABLE in schema.sql, so a fresh database never needs the ALTER.)
+   234	 */
+   235	export const COLUMN_GUARDS: ColumnGuard[] = [
+   236	  {
+   237	    table: 'device_tokens',
+   238	    column: 'platform',
+   239	    needed: (col) => col !== null && !/'web'/i.test(col.COLUMN_TYPE),
+   240	    ddl: "ALTER TABLE device_tokens MODIFY platform ENUM('ios','android','web') NOT NULL",
+   241	    why: "browser Web Push subscriptions are stored with platform='web'",
+   242	  },
+   243	  {
+   244	    table: 'analytics_fcr_settings',
+   245	    column: 'callback_window_hours',
+   246	    needed: (col) => col === null,
+   247	    ddl: 'ALTER TABLE analytics_fcr_settings ADD COLUMN callback_window_hours SMALLINT UNSIGNED NOT NULL DEFAULT 24 AFTER short_abandon_secs',
+   248	    why: 'FCR and abandoned-caller recovery count our own callbacks within this window',
+   249	  },
+   250	  addColumn(
+   251	    'pause_reasons',
+   252	    'max_break_secs',
+   253	    `ALTER TABLE pause_reasons ADD COLUMN max_break_secs INT NULL DEFAULT ${DEFAULT_BREAK_WINDOW_SECS}`,
+   254	    'break window: offline time during a break counts as the break up to this many seconds from its start',
+   255	    // Every break gets the default window; system reasons (wrap-up) are not breaks.
+   256	    ['UPDATE pause_reasons SET max_break_secs = NULL WHERE is_system = 1'],
+   257	  ),
+   258	  {
+   259	    // The column first shipped with no default (NULL = no window): move it to the 30-min
+   260	    // default once, filling the breaks that were never given a window.
+   261	    table: 'pause_reasons',
+   262	    column: 'max_break_secs',
+   263	    needed: (col) => col !== null && String(col.COLUMN_DEFAULT ?? '') !== String(DEFAULT_BREAK_WINDOW_SECS),
+   264	    ddl: `ALTER TABLE pause_reasons MODIFY max_break_secs INT NULL DEFAULT ${DEFAULT_BREAK_WINDOW_SECS}`,
+   265	    then: [`UPDATE pause_reasons SET max_break_secs = ${DEFAULT_BREAK_WINDOW_SECS} WHERE is_system = 0 AND max_break_secs IS NULL`],
+   266	    why: 'breaks default to a 30-minute break window',
+   267	  },
+   268	  // CRM delivery retry queue: webhook_deliveries rows became queue rows. Existing rows
+   269	  // are finished attempts, so they are backfilled as delivered/failed with one attempt.
+   270	  addColumn(
+   271	    'webhook_deliveries',
+   272	    'delivery_uuid',
+   273	    'ALTER TABLE webhook_deliveries ADD COLUMN delivery_uuid CHAR(36) NULL, ADD UNIQUE KEY uq_delivery_uuid (delivery_uuid)',
+   274	    'the idempotency key every attempt of a delivery carries',
+   275	  ),
+   276	  addColumn(
+   277	    'webhook_deliveries',
+   278	    'status',
+   279	    "ALTER TABLE webhook_deliveries ADD COLUMN status VARCHAR(12) NOT NULL DEFAULT 'pending'",
+   280	    'delivery state for the retry queue',
+   281	    ["UPDATE webhook_deliveries SET status = IF(success = 1, 'delivered', 'failed')"],
+   282	  ),
+   283	  addColumn(
+   284	    'webhook_deliveries',
+   285	    'attempts',
+   286	    'ALTER TABLE webhook_deliveries ADD COLUMN attempts SMALLINT UNSIGNED NOT NULL DEFAULT 1',
+   287	    'sends of a delivery so far',
+   288	  ),
+   289	  addColumn(
+   290	    'webhook_deliveries',
+   291	    'max_attempts',
+   292	    'ALTER TABLE webhook_deliveries ADD COLUMN max_attempts SMALLINT UNSIGNED NOT NULL DEFAULT 1',
+   293	    'the retry budget of a delivery',
+   294	  ),
+   295	  addColumn(
+   296	    'webhook_deliveries',
+   297	    'next_attempt_at',
+   298	    'ALTER TABLE webhook_deliveries ADD COLUMN next_attempt_at DATETIME NULL, ADD INDEX idx_due (status, next_attempt_at)',
+   299	    'when the retry worker may send a delivery again',
+   300	  ),
+   301	  addColumn(
+   302	    'webhook_deliveries',
+   303	    'endpoint_path',
+   304	    'ALTER TABLE webhook_deliveries ADD COLUMN endpoint_path VARCHAR(255) NULL',
+   305	    'the push path a retry reuses',
+   306	  ),
+   307	  addColumn(
+   308	    'webhook_deliveries',
+   309	    'trigger_kind',
+   310	    "ALTER TABLE webhook_deliveries ADD COLUMN trigger_kind VARCHAR(16) NOT NULL DEFAULT 'hangup'",
+   311	    'which push trigger queued a delivery',
+   312	  ),
+   313	  addColumn(
+   314	    'webhook_deliveries',
+   315	    'delivered_at',
+   316	    'ALTER TABLE webhook_deliveries ADD COLUMN delivered_at DATETIME NULL',
+   317	    'when a delivery landed',
+   318	  ),
+   319	  // Contacts pushed over the API: a third source and the pushing system's identity.
+   320	  {
+   321	    table: 'contacts',
+   322	    column: 'source',
+   323	    needed: (col) => col !== null && !/'api'/i.test(col.COLUMN_TYPE),
+   324	    ddl: "ALTER TABLE contacts MODIFY source ENUM('manual','api','crm') NOT NULL DEFAULT 'manual'",
+   325	    why: "contacts pushed by an external system are stored with source='api'",
+   326	  },
+   327	  addColumn(
+   328	    'contacts',
+   329	    'external_id',
+   330	    'ALTER TABLE contacts ADD COLUMN external_id VARCHAR(128) NULL, ADD COLUMN source_system VARCHAR(48) NULL, ' +
+   331	      'ADD UNIQUE KEY uniq_contact_external (source_system, external_id), ADD INDEX idx_contact_name (name(150), id)',
+   332	    "the pushing system's own contact id, and keyset paging by name",
+   333	  ),
+   334	  addColumn('groups', 'archived_at', 'ALTER TABLE groups ADD COLUMN archived_at DATETIME NULL DEFAULT NULL', 'a deleted group is archived; its history stays'),
+   335	  addColumn(
+   336	    'call_supervision',
+   337	    'supervisor_user_id',
+   338	    'ALTER TABLE call_supervision ADD COLUMN supervisor_user_id INT NULL',
+   339	    'the OpDesk user who listened, whispered or barged',
+   340	  ),
+   341	];
+   342	
+   343	// ---------------------------------------------------------------------------
+   344	// Step 3b: group links -> dated scope (one time)
+   345	// ---------------------------------------------------------------------------
+   346	
+   347	/** "From the beginning": the start of every row carried over from before history was kept. */
+   348	export const EPOCH = '1970-01-01 00:00:00';
+   349	
+   350	/** The undated tables the dated scope replaced. */
+   351	export const LEGACY_SCOPE_TABLES = ['user_groups', 'group_agents', 'group_queues'];
+   352	
+   353	async function tableExists(name: string, conn?: Executor): Promise<boolean> {
+   354	  const row = await queryOne(
+   355	    'SELECT 1 AS found FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+   356	    [name],
+   357	    conn,
+   358	  );
+   359	  return row !== null;
+   360	}
+   361	
+   362	/**
+   363	 * Copy the undated group links (user_groups, group_agents, group_queues) into the dated
+   364	 * tables, once, then drop them. Every copied row starts at EPOCH, so nobody loses what they
+   365	 * saw before the upgrade.
+   366	 *
+   367	 *   group_agents + agent accounts in user_groups -> agent_group_history (by extension)
+   368	 *   group_queues                                 -> queue_group_history
+   369	 *   supervisors in user_groups                   -> scope_grants (type group)
+   370	 *   hidden user_<id> groups (old direct links)   -> scope_grants (type extension / queue), group archived
+   371	 *   users.extension                              -> user_extension_history
+   372	 *
+   373	 * The copy is one transaction: on any error nothing is written, the old tables stay, and the
+   374	 * next start tries again. It only runs while the dated tables are empty, so a restart between
+   375	 * the commit and the drop just drops. An agent in several groups keeps all of them (the Teams
+   376	 * page asks the admin to pick one).
+   377	 */
+   378	export async function migrateScopeHistory(): Promise<'none' | 'copied' | 'dropped'> {
+   379	  const legacy: string[] = [];
+   380	  for (const t of LEGACY_SCOPE_TABLES) if (await tableExists(t)) legacy.push(t);
+   381	  if (!legacy.length) return 'none';
+   382	  const has = (t: string) => legacy.includes(t);
+   383	  const counted = await queryOne(
+   384	    'SELECT (SELECT COUNT(*) FROM agent_group_history) + (SELECT COUNT(*) FROM queue_group_history) + ' +
+   385	      '(SELECT COUNT(*) FROM scope_grants) + (SELECT COUNT(*) FROM user_extension_history) AS n',
+   386	  );
+   387	  let result: 'copied' | 'dropped' = 'dropped';
+   388	  if (Number(counted?.n ?? 0) === 0) {
+   389	    await withTransaction(async (conn) => {
+   390	      const hidden = "g.name LIKE 'user\\_%'";
+   391	      await execute(
+   392	        "INSERT INTO user_extension_history (user_id, extension, effective_from) SELECT id, extension, ? FROM users WHERE extension IS NOT NULL AND extension <> ''",
+   393	        [EPOCH],
+   394	        conn,
+   395	      );
+   396	      const agentSources: string[] = [];
+   397	      if (has('group_agents')) {
+   398	        agentSources.push(`SELECT ga.agent_ext AS ext, ga.group_id FROM group_agents ga JOIN groups g ON g.id = ga.group_id WHERE NOT ${hidden}`);
+   399	      }
+   400	      if (has('user_groups')) {
+   401	        agentSources.push(
+   402	          "SELECT u.extension AS ext, ug.group_id FROM user_groups ug JOIN users u ON u.id = ug.user_id JOIN groups g ON g.id = ug.group_id " +
+   403	            `WHERE u.role = 'agent' AND u.extension IS NOT NULL AND u.extension <> '' AND NOT ${hidden}`,
+   404	        );
+   405	      }
+   406	      if (agentSources.length) {
+   407	        await execute(
+   408	          `INSERT INTO agent_group_history (agent_ext, group_id, effective_from) SELECT ext, group_id, ? FROM (${agentSources.join(' UNION ')}) m`,
+   409	          [EPOCH],
+   410	          conn,
+   411	        );
+   412	      }
+   413	      if (has('group_queues')) {
+   414	        await execute(
+   415	          'INSERT INTO queue_group_history (queue_extension, group_id, effective_from) ' +
+   416	            `SELECT gq.queue_extension, gq.group_id, ? FROM group_queues gq JOIN groups g ON g.id = gq.group_id WHERE NOT ${hidden}`,
+   417	          [EPOCH],
+   418	          conn,
+   419	        );
+   420	      }
+   421	      if (has('user_groups')) {
+   422	        await execute(
+   423	          "INSERT INTO scope_grants (user_id, type, resource_key, can_control, effective_from) " +
+   424	            "SELECT ug.user_id, 'group', CAST(ug.group_id AS CHAR), 1, ? FROM user_groups ug JOIN users u ON u.id = ug.user_id " +
+   425	            `JOIN groups g ON g.id = ug.group_id WHERE u.role = 'supervisor' AND NOT ${hidden}`,
+   426	          [EPOCH],
+   427	          conn,
+   428	        );
+   429	        // The old per-user groups: what they held was assigned to that one user directly.
+   430	        if (has('group_agents')) {
+   431	          await execute(
+   432	            "INSERT INTO scope_grants (user_id, type, resource_key, can_control, effective_from) " +
+   433	              "SELECT DISTINCT ug.user_id, 'extension', ga.agent_ext, 1, ? FROM user_groups ug JOIN groups g ON g.id = ug.group_id " +
+   434	              `JOIN group_agents ga ON ga.group_id = g.id JOIN users u ON u.id = ug.user_id WHERE ${hidden} AND u.role = 'supervisor'`,
+   435	            [EPOCH],
+   436	            conn,
+   437	          );
+   438	        }
+   439	        if (has('group_queues')) {
+   440	          await execute(
+   441	            "INSERT INTO scope_grants (user_id, type, resource_key, can_control, effective_from) " +
+   442	              "SELECT DISTINCT ug.user_id, 'queue', gq.queue_extension, 1, ? FROM user_groups ug JOIN groups g ON g.id = ug.group_id " +
+   443	              `JOIN group_queues gq ON gq.group_id = g.id JOIN users u ON u.id = ug.user_id WHERE ${hidden} AND u.role = 'supervisor'`,
+   444	            [EPOCH],
+   445	            conn,
+   446	          );
+   447	        }
+   448	      }
+   449	      await execute(`UPDATE groups g SET archived_at = NOW() WHERE ${hidden} AND archived_at IS NULL`, [], conn);
+   450	    });
+   451	    result = 'copied';
+   452	    log.info('✅ Group links copied into the dated scope tables');
+   453	  }
+   454	  for (const t of legacy) await execute(`DROP TABLE IF EXISTS ${t}`);
+   455	  log.info('✅ Dropped the undated group tables (%s)', legacy.join(', '));
+   456	  return result;
+   457	}
+   458	
+   459	/** Apply every COLUMN_GUARDS change the live table still needs. Returns the ALTERs run. */
+   460	export async function applyColumnGuards(guards: ColumnGuard[] = COLUMN_GUARDS): Promise<string[]> {
+   461	  const ran: string[] = [];
+   462	  for (const g of guards) {
+   463	    try {
+   464	      const table = await queryOne(
+   465	        'SELECT 1 AS found FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+   466	        [g.table],
+   467	      );
+   468	      if (!table) continue;
+   469	      const col = (await queryOne(
+   470	        'SELECT COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT FROM information_schema.COLUMNS ' +
+   471	          'WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?',
+   472	        [g.table, g.column],
+   473	      )) as ColumnInfo | null;
+   474	      if (!g.needed(col)) continue;
+   475	      await execute(g.ddl);
+   476	      ran.push(g.ddl);
+   477	      for (const sql of g.then ?? []) {
+   478	        await execute(sql);
+   479	        ran.push(sql);
+   480	      }
+   481	      log.info('✅ Migrated %s.%s (%s)', g.table, g.column, g.why);
+   482	    } catch (e) {
+   483	      log.warning('⚠️  Column migration %s.%s failed: %s', g.table, g.column, e);
+   484	    }
+   485	  }
+   486	  return ran;
+   487	}
+   488	
+   489	// ---------------------------------------------------------------------------
+   490	// Step 4: seeds
+   491	// ---------------------------------------------------------------------------
+   492	
+   493	/**
+   494	 * The admin password override, as Python's _resolve_admin_password_hash:
+   495	 *   1. backend/.admin_init_hash (install.sh writes a bcrypt hash there): read, then deleted;
+   496	 *   2. OPDESK_ADMIN_PASSWORD (plain text, hashed here): applied on every start while set.
+   497	 * null when neither is configured.
+   498	 */
+   499	export async function resolveAdminPasswordHash(): Promise<string | null> {
+   500	  try {
+   501	    if (fs.existsSync(ADMIN_INIT_HASH_FILE)) {
+   502	      const hash = fs.readFileSync(ADMIN_INIT_HASH_FILE, 'utf8').trim();
+   503	      if (hash) {
+   504	        fs.rmSync(ADMIN_INIT_HASH_FILE, { force: true });
+   505	        return hash;
+   506	      }
+   507	    }
+   508	  } catch (e) {
+   509	    log.warning('⚠️  Could not read %s: %s', ADMIN_INIT_HASH_FILE, e);
+   510	  }
+   511	  const plain = env('OPDESK_ADMIN_PASSWORD', '');
+   512	  if (plain) return bcrypt.hash(plain, BCRYPT_ROUNDS);
+   513	  return null;
+   514	}
+   515	
+   516	/** The admin account: created only when there are no users at all; the override always applies. */
+   517	async function seedAdmin(): Promise<void> {
+   518	  const override = await resolveAdminPasswordHash();
+   519	  const row = await queryOne('SELECT COUNT(*) AS n FROM users');
+   520	  if (row && Number(row.n) === 0) {
+   521	    await execute("INSERT IGNORE INTO users (username, password_hash, name, role) VALUES ('admin', ?, 'Admin', 'admin')", [
+   522	      override ?? DEFAULT_ADMIN_PASSWORD_HASH,
+   523	    ]);
+   524	    log.info('✅ Created the admin account');
+   525	  }
+   526	  if (override) {
+   527	    await execute("UPDATE users SET password_hash = ? WHERE username = 'admin'", [override]);
+   528	    log.info('✅ Admin password applied');
+   529	  }
+   530	}
+   531	
+   532	/**
+   533	 * Settings with a fixed default, written only when the key has no row at all
+   534	 * (INSERT IGNORE: an admin's empty value stays empty).
+   535	 */
+   536	export const FIXED_DEFAULT_SETTINGS: Record<string, string> = {
+   537	  SLA_DEFAULT_SECS: '20',
+   538	  ANALYTICS_ENABLED: 'true',
+   539	  // Not-Ready / wrap-up: the cap on automatic after-call work, and the daily shift
+   540	  // boundary (forced logout and the adherence day). Their readers apply the same
+   541	  // defaults when the row is missing; seeding just makes them visible in Settings.
+   542	  WRAPUP_MAX_SECS: '120',
+   543	  SHIFT_RESET_TIME: '00:00',
+   544	  // Audit rows (changes, recording plays, exports, live actions, refusals) are kept this long.
+   545	  AUDIT_RETENTION_DAYS: '365',
+   546	};
+   547	
+   548	async function seedFixedRows(): Promise<void> {
+   549	  await execute('INSERT IGNORE INTO analytics_fcr_settings (id, window_days, short_abandon_secs) VALUES (1, 7, 5)');
+   550	  for (const [key, value] of Object.entries(FIXED_DEFAULT_SETTINGS)) {
+   551	    await execute('INSERT IGNORE INTO OpDesk_settings (setting_key, setting_value) VALUES (?, ?)', [key, value]);
+   552	  }
+   553	}
+   554	
+   555	/** Default codes into an empty catalog only (deleted codes stay deleted); system codes always. */
+   556	async function seedPauseReasons(): Promise<void> {
+   557	  const row = await queryOne('SELECT COUNT(*) AS n FROM pause_reasons');
+   558	  // Breaks take the column's default window (30 min); system reasons get none.
+   559	  const sql =
+   560	    'INSERT IGNORE INTO pause_reasons (code, label, productive, color, sort_order, is_active, is_system) VALUES (?, ?, ?, ?, ?, 1, ?)';
+   561	  const systemSql =
+   562	    'INSERT IGNORE INTO pause_reasons (code, label, productive, color, sort_order, is_active, is_system, max_break_secs) VALUES (?, ?, ?, ?, ?, 1, ?, NULL)';
+   563	  if (row && Number(row.n) === 0) {
+   564	    for (const r of DEFAULT_PAUSE_REASONS) await execute(sql, [...r]);
+   565	    log.info('✅ Seeded %d default Not-Ready codes', DEFAULT_PAUSE_REASONS.length);
+   566	  }
+   567	  for (const r of SYSTEM_PAUSE_REASONS) await execute(systemSql, [...r]);
+   568	}
+   569	
+   570	// The CRM push's default field selection and the renamed catalog fields (mirrors
+   571	// crm.py DEFAULT_CRM_SYNC_FIELDS / RETIRED_CRM_SYNC_FIELDS).
+   572	export const DEFAULT_CRM_SYNC_FIELDS = ['caller', 'destination', 'duration', 'talk_time', 'datetime', 'call_status', 'call_type', 'queue'];
+   573	export const RETIRED_CRM_SYNC_FIELDS: Record<string, string> = { linkedid: 'call_id' };
+   574	
+   575	/** ':<port>' for the HTTPS port Nginx serves OpDesk on, or '' for the default 443. */
+   576	export function publicPortSuffix(): string {
+   577	  const port = env('NGINX_HTTPS_PORT', '').trim();
+   578	  return port && port !== '443' ? `:${port}` : '';
+   579	}
+   580	
+   581	/**
+   582	 * The local IPv4 address used for the WebRTC default: the interface the OS would route
+   583	 * 8.8.8.8 through (a UDP connect sends nothing), else the first external IPv4, else
+   584	 * loopback.
+   585	 */
+   586	export async function detectLocalIp(): Promise<string> {
+   587	  const viaRoute = await new Promise<string | null>((resolve) => {
+   588	    const sock = dgram.createSocket('udp4');
+   589	    const done = (v: string | null) => {
+   590	      clearTimeout(timer);
+   591	      try {
+   592	        sock.close();
+   593	      } catch {
+   594	        /* already closed */
+   595	      }
+   596	      resolve(v);
+   597	    };
+   598	    const timer = setTimeout(() => done(null), 1000);
+   599	    sock.on('error', () => done(null));
+   600	    try {
+   601	      sock.connect(80, '8.8.8.8', () => {
+   602	        try {
+   603	          done(sock.address().address);
+   604	        } catch {
+   605	          done(null);
+   606	        }
+   607	      });
+   608	    } catch {
+   609	      done(null);
+   610	    }
+   611	  });
+   612	  if (viaRoute && viaRoute !== '0.0.0.0') return viaRoute;
+   613	  for (const addrs of Object.values(os.networkInterfaces())) {
+   614	    for (const a of addrs || []) if (a.family === 'IPv4' && !a.internal) return a.address;
+   615	  }
+   616	  return '127.0.0.1';
+   617	}
+   618	
+   619	/** server.py's default settings, written when a key is missing OR empty. */
+   620	export function defaultSettings(webrtcDefault: string): Record<string, string> {
+   621	  return {
+   622	    SIP_TLS_ENABLED: 'false',
+   623	    QOS_ENABLED: 'false',
+   624	    CRM_ENABLED: 'false',
+   625	    CRM_AUTH_TYPE: 'api_key',
+   626	    CRM_ENDPOINT_PATH: '/api/calls',
+   627	    CRM_TIMEOUT: '30',
+   628	    CRM_VERIFY_SSL: 'true',
+   629	    // Call-data sync (push): defaults reproduce the original fixed payload, so enabling
+   630	    // CRM on an upgraded install keeps the exact same behaviour.
+   631	    CRM_SYNC_ENABLED: 'true',
+   632	    CRM_SYNC_METHOD: 'POST',
+   633	    CRM_SYNC_FIELDS: DEFAULT_CRM_SYNC_FIELDS.join(','),
+   634	    CRM_SYNC_DIR_INBOUND: 'true',
+   635	    CRM_SYNC_DIR_OUTBOUND: 'true',
+   636	    CRM_SYNC_DIR_INTERNAL: 'true',
+   637	    CRM_BLOCK_PRIVATE: 'false', // allow on-prem/LAN CRM by default
+   638	    CRM_SYNC_DURATION_FORMAT: 'hms', // hms | seconds
+   639	    CRM_SYNC_STATUS_MAP: '{}', // {FROM: TO} outcome remap
+   640	    CRM_SYNC_KEY_MAP: '{}', // {defaultKey: customKey} rename
+   641	    // When the push fires, and the automatic retry of a failed push.
+   642	    CRM_SYNC_TRIGGER: 'hangup', // hangup | wrapup
+   643	    CRM_SYNC_WRAPUP_TIMEOUT: '600', // seconds a wrap-up push waits at most
+   644	    CRM_SYNC_RETRY_ENABLED: 'true',
+   645	    CRM_SYNC_RETRY_MAX_ATTEMPTS: '5',
+   646	    CRM_SYNC_RETRY_DELAYS: '30,120,600,1800', // backoff ladder in seconds; the last repeats
+   647	    // Contact lookup: GET template with [Number], name template of JSON paths, prefix
+   648	    // strategy, last-N-digit matching, optional verification.
+   649	    CRM_LOOKUP_ENABLED: 'false',
+   650	    CRM_LOOKUP_URL: '',
+   651	    CRM_LOOKUP_NAME_TEMPLATE: '',
+   652	    CRM_LOOKUP_NUMBER_FORMAT: 'digits', // digits | as_is | plus | zeros
+   653	    CRM_LOOKUP_MATCH_DIGITS: '0', // compare/cache on last N digits (0 = full)
+   654	    CRM_LOOKUP_VERIFY_PATH: '',
+   655	    CRM_LOOKUP_TTL_HOURS: '24',
+   656	    WEBHOOK_LOG_RETENTION_DAYS: '30',
+   657	    CLICK_TO_CALL_CONTEXT: 'from-internal',
+   658	    WEBRTC_PBX_SERVER: webrtcDefault,
+   659	  };
+   660	}
+   661	
+   662	/** Rewrite retired catalog names in CRM_SYNC_FIELDS (idempotent). The new value, or null when unchanged. */
+   663	export function rewriteRetiredSyncFields(raw: string): string | null {
+   664	  const out: string[] = [];
+   665	  const seen = new Set<string>();
+   666	  let changed = false;
+   667	  for (let name of raw.split(',')) {
+   668	    name = name.trim();
+   669	    if (!name) continue;
+   670	    if (Object.prototype.hasOwnProperty.call(RETIRED_CRM_SYNC_FIELDS, name)) {
+   671	      name = RETIRED_CRM_SYNC_FIELDS[name];
+   672	      changed = true;
+   673	    }
+   674	    if (!seen.has(name)) {
+   675	      seen.add(name);
+   676	      out.push(name);
+   677	    }
+   678	  }
+   679	  return changed ? out.join(',') : null;
+   680	}
+   681	
+   682	/** server.py's startup settings: the WEBRTC_PBX_SERVER port rewrite, the defaults, the CRM_SYNC_FIELDS rename. */
+   683	async function seedDefaultSettings(): Promise<void> {
+   684	  const host = env('OPDESK_DOMAIN', '').trim() || (await detectLocalIp());
+   685	  const suffix = publicPortSuffix();
+   686	  const webrtcDefault = `wss://${host}${suffix}/sip-ws`;
+   687	
+   688	  // Before the Nginx port reached the backend, the default was seeded without a port,
+   689	  // which points at whatever owns 443 (e.g. FreePBX's Apache) when Nginx is elsewhere.
+   690	  if (suffix && (await getSetting('WEBRTC_PBX_SERVER')) === `wss://${host}/sip-ws`) {
+   691	    await setSetting('WEBRTC_PBX_SERVER', webrtcDefault);
+   692	    log.info('Migrated WEBRTC_PBX_SERVER to %s', webrtcDefault);
+   693	  }
+   694	
+   695	  for (const [key, value] of Object.entries(defaultSettings(webrtcDefault))) {
+   696	    const current = await getSetting(key);
+   697	    if (current === null || current === '') {
+   698	      if (await setSetting(key, value)) log.info('Initialized default setting: %s=%s', key, value);
+   699	    }
+   700	  }
+   701	
+   702	  // parse_sync_fields drops names not in the catalog, so a retired name would silently
+   703	  // lose a selected field on upgrade.
+   704	  const raw = await getSetting('CRM_SYNC_FIELDS', '');
+   705	  if (raw) {
+   706	    const next = rewriteRetiredSyncFields(raw);
+   707	    if (next !== null && (await setSetting('CRM_SYNC_FIELDS', next))) log.info('Migrated retired CRM_SYNC_FIELDS names -> %s', next);
+   708	  }
+   709	}
+   710	
+   711	// ---------------------------------------------------------------------------
+   712	// Entry point
+   713	// ---------------------------------------------------------------------------
+   714	
+   715	async function step(name: string, fn: () => Promise<unknown>): Promise<void> {
+   716	  try {
+   717	    await fn();
+   718	  } catch (e) {
+   719	    log.error('❌ Migration step "%s" failed: %s', name, e);
+   720	  }
+   721	}
+   722	
+   723	/**
+   724	 * Bring the app database up to backend/schema.sql and seed it. Idempotent; never
+   725	 * throws (each step logs its own failure). Run once at startup, before anything reads
+   726	 * the database.
+   727	 */
+   728	export async function migrate(): Promise<void> {
+   729	  // A second instance pointed at a database another OpDesk version still serves (the
+   730	  // side-by-side test of a new build) must not change that database's schema or seeds.
+   731	  if (envFlag('OPDESK_SKIP_MIGRATION')) {
+   732	    log.warning('⚠️  OPDESK_SKIP_MIGRATION is set: the %s database schema is not checked', appDbName());
+   733	    return;
+   734	  }
+   735	  log.info('Checking the %s database schema...', appDbName());
+   736	  await step('database', ensureDatabase);
+   737	  await step('tables', () => ensureTables());
+   738	  await step('columns', () => applyColumnGuards());
+   739	  await step('dated scope', migrateScopeHistory);
+   740	  await step('admin account', seedAdmin);
+   741	  await step('fixed defaults', seedFixedRows);
+   742	  await step('Not-Ready codes', seedPauseReasons);
+   743	  await step('default settings', seedDefaultSettings);
+   744	}
+   745	
+   746	/** Tables schema.sql defines (for diagnostics and tests). */
+   747	export function schemaTables(schemaText: string = fs.readFileSync(SCHEMA_FILE, 'utf8')): string[] {
+   748	  return createTableStatements(schemaText).map((t) => t.table);
+   749	}
+   750	
+   751	/** Tables schema.sql defines that the connected database lacks. */
+   752	export async function missingTables(): Promise<string[]> {
+   753	  const present = new Set(
+   754	    (await query('SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()')).map((r) => String(r.TABLE_NAME)),
+   755	  );
+   756	  return schemaTables().filter((t) => !present.has(t));
+   757	}
+
+===== STARTUP / SIDE EFFECT CALL SITES =====
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/api/routes/ws.ts:404:      await handleClientMessage(websocket, message);
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/api/routes/ws.ts:450:export async function handleClientMessage(websocket: WebSocket, message: unknown): Promise<void> {
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/api/routes/pbx.controller.ts:17:  disableQos, disableSipTls, enableQos, enableSipTls, pbxApplyCommand, pbxKind, reloadAsteriskSip, settingOn, TLS_PORT,
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/api/routes/pbx.controller.ts:88:  async enableQosEndpoint(@Req() req: Request) {
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/api/routes/pbx.controller.ts:91:      ok = await enableQos();
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/api/routes/recording.controller.ts:22:  enableRecording,
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/api/routes/recording.controller.ts:114:  async enableRecordingEndpoint(@Req() req: Request) {
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/api/routes/recording.controller.ts:122:      ok = await enableRecording({ mixFormat: fmt, vad: true, pbx });
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/api/routes/push.controller.ts:24:import { disableMobileWake, enableMobileWake } from '../../services/dialplan';
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/api/routes/push.controller.ts:209:  const ok = enabled ? await enableMobileWake(hold, settle) : await disableMobileWake();
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/api/routes/push.controller.ts:409:  async enableMobileWake(@Req() req: Request) {
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/core/shadow.ts:2: * Shadow mode (OPDESK_SHADOW=1): a second OpDesk instance run beside the live one, against
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/core/shadow.ts:25:  return envFlag('OPDESK_SHADOW', false);
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/core/lifespan.ts:13: * OPDESK_SHADOW=1 (core/shadow.ts) runs all of this against a copy of the app database
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/core/lifespan.ts:25:import { enableMobileWake, enableQos, enableRecording, recordingHookConflicts } from '../services/dialplan';
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/core/lifespan.ts:27:import * as firewallGeoip from '../services/firewall-geoip';
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/core/lifespan.ts:29:import { startRecoverySweep, stopRecoverySweep, stopVadWorker } from '../services/vad-runner';
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/core/lifespan.ts:63:async function migrateDatabase(): Promise<void> {
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/core/lifespan.ts:99:  await migrateDatabase();
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/core/lifespan.ts:113:    log.info((await enableQos()) ? 'QoS configuration enabled on startup' : 'Failed to enable QoS configuration on startup');
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/core/lifespan.ts:121:      const ok = await enableMobileWake(wake.hold_seconds, wake.settle_seconds);
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/core/lifespan.ts:135:    if (!(await enableRecording({ mixFormat: format }))) {
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/core/lifespan.ts:142:    startRecoverySweep();
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/core/lifespan.ts:152:  await optional('GeoIP firewall', () => firewallGeoip.start());
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/core/lifespan.ts:180:  await step('GeoIP firewall', () => firewallGeoip.stop());
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/core/lifespan.ts:183:  await step('recording recovery', () => stopRecoverySweep());
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/services/dialplan.ts:450:export async function enableQos(): Promise<boolean> {
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/services/dialplan.ts:626:export async function enableMobileWake(holdSeconds: number | null = null, settleSeconds: number | null = null): Promise<boolean> {
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/services/dialplan.ts:993:export async function enableRecording(
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/services/realtime.ts:20:import { startBackgroundJobs, stopBackgroundJobs } from './background';
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/services/realtime.ts:54:  startBackgroundJobs();
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/services/background.ts:139:export function startBackgroundJobs(): void {
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/services/vad-runner.ts:453:export function startRecoverySweep(firstDelayS = 60): void {
+/root/opdesk-review-2026-12-11/source-monitoring-release/backend/src/services/vad-runner.ts:476:export function stopRecoverySweep(): void {
+
+===== RELEASE COPY INTEGRITY =====
+DIFF_EXIT_CODE=0
+===== END PHASE B =====
